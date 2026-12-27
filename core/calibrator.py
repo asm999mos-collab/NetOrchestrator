@@ -95,7 +95,7 @@ FREE_NODE_PING_TIMEOUT = 1.2
 FALLBACK_CHECK_TIMEOUT = 2.5
 #: Размер пачки параллельного батч-теста узлов Шага 3: по одному лёгкому
 #: временному sing-box на узел, все узлы пачки проверяются одновременно.
-FREE_NODE_BATCH_SIZE = 6
+FREE_NODE_BATCH_SIZE = 10
 #: Диапазон портов временных sing-box батч-теста Шага 3. Не пересекается
 #: с mixed-портом (10808) и диапазоном локальных портов ByeDPI (10810-10899).
 PROBE_PORT_START = 21810
@@ -924,6 +924,51 @@ class Calibrator:
                 executor.shutdown(wait=False, cancel_futures=True)
         return None
 
+    def _probe_node_config(self, node_url: str, port: int) -> dict:
+        """Создаёт временный конфиг sing-box для батч-теста одного узла."""
+        outbound = parse_fallback_url(node_url)
+        if outbound is None:
+            raise ValueError(f"Неподдерживаемый URL узла: {node_url}")
+        
+        outbound = {**outbound, "tag": "proxy"}
+        return {
+            "log": {"level": "warn", "timestamp": False},
+            "dns": {
+                "servers": [
+                    {
+                        "tag": "probe-doh",
+                        "type": "https",
+                        "server": DOH_FALLBACK_IP,
+                        "server_port": 443,
+                        "path": "/dns-query",
+                        "detour": "proxy",
+                    },
+                    {"tag": "probe-local", "type": "udp", "server": "1.1.1.1"},
+                ],
+                "final": "proxy",
+            },
+            "inbounds": [
+                {
+                    "type": "mixed",
+                    "tag": "probe-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": port,
+                },
+            ],
+            "outbounds": [
+                {"type": "direct", "tag": "direct"},
+                outbound,
+            ],
+            "route": {
+                "rules": [{"inbound": "probe-in", "outbound": "proxy"}],
+                "final": "proxy",
+                "auto_detect_interface": True,
+                # Резолв адреса самого узла (если он доменный) — через
+                # локальный DNS: DoH детурится в узел, цикла резолва нет.
+                "default_domain_resolver": "probe-local",
+            },
+        }
+
     def _probe_node(
         self,
         node_url: str,
@@ -948,45 +993,8 @@ class Calibrator:
         if outbound is None:
             log.debug("Батч-тест: URL узла не распознан: %s", node_url)
             return False
-        outbound = {**outbound, "tag": "probe-out"}
-        config = {
-            "log": {"level": "warn", "timestamp": False},
-            "dns": {
-                "servers": [
-                    {
-                        "tag": "probe-doh",
-                        "type": "https",
-                        "server": DOH_FALLBACK_IP,
-                        "server_port": 443,
-                        "path": "/dns-query",
-                        "detour": "probe-out",
-                    },
-                    {"tag": "probe-local", "type": "udp", "server": "8.8.8.8"},
-                ],
-                "final": "probe-doh",
-            },
-            "inbounds": [
-                {
-                    "type": "mixed",
-                    "tag": "probe-in",
-                    "listen": "127.0.0.1",
-                    "listen_port": port,
-                },
-            ],
-            "outbounds": [
-                {"type": "direct", "tag": "direct"},
-                outbound,
-            ],
-            "route": {
-                "rules": [{"inbound": "probe-in", "outbound": "probe-out"}],
-                "final": "direct",
-                "auto_detect_interface": True,
-                # Резолв адреса самого узла (если он доменный) — через
-                # локальный DNS: DoH детурится в узел, цикла резолва нет.
-                "default_domain_resolver": "probe-local",
-            },
-        }
-
+        config = self._probe_node_config(node_url, port)
+        
         singbox_path = getattr(self._manager, "singbox_path", None)
         if singbox_path is None or not Path(singbox_path).is_file():
             log.warning("Батч-тест Шага 3: sing-box.exe не найден — проверка пропущена")

@@ -399,6 +399,28 @@ class BuildCommandTest(unittest.TestCase):
         self.assertEqual(command.count("--new"), 1)
         self.assertNotIn("--new", command[-1])
 
+    def test_discord_hybrid_no_duplicate_args(self) -> None:
+        """Discord-профиль на byedpi: DISCORD_VOICE_UDP_ARGS встречается ровно 1 раз,
+        команда не заканчивается на --new, нет дублирования."""
+        self._enable("Discord", "byedpi", ["--oob", "1"])
+        
+        command = self.manager.build_command(self.store.all())
+        
+        # DISCORD_VOICE_UDP_ARGS должен встречаться ровно 1 раз
+        discord_args_count = sum(1 for arg in command if arg in DISCORD_VOICE_UDP_ARGS)
+        self.assertEqual(discord_args_count, len(DISCORD_VOICE_UDP_ARGS))
+        
+        # Команда не должна заканчиваться на --new
+        self.assertNotEqual(command[-1], "--new")
+        
+        # Проверка точной структуры команды
+        expected_start = [str(self.manager.winws_path)] + list(GLOBAL_ARGS)
+        self.assertEqual(command[:len(expected_start)], expected_start)
+        
+        # DISCORD_VOICE_UDP_ARGS должны идти после GLOBAL_ARGS
+        discord_start_idx = next(i for i, arg in enumerate(command) if arg in DISCORD_VOICE_UDP_ARGS)
+        self.assertGreater(discord_start_idx, len(expected_start) - 1)
+
     def test_hybrid_blocks_after_discord_voice_block(self) -> None:
         """QUIC/UDP-блоки остальных не-Discord hybrid-профилей идут строго
         после голосового блока Discord, разделённые одним --new."""

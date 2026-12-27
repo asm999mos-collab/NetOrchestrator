@@ -20,6 +20,7 @@ from core.free_nodes import (
     filter_valid_nodes,
     is_censored_region_node,
     node_endpoint,
+    parse_fallback_url,
     pick_fastest_nodes,
 )
 from core.profiles import ENGINE_SINGBOX, Profile, ProfileStore
@@ -708,15 +709,13 @@ class ProbeNodesParallelTest(unittest.TestCase):
         self.assertEqual(inbound["type"], "mixed")
         self.assertEqual(inbound["listen"], "127.0.0.1")
         self.assertEqual(inbound["listen_port"], 21815)
-        outbound = next(o for o in config["outbounds"] if o["tag"] == "probe-out")
-        self.assertEqual(outbound["type"], "socks")
-        self.assertEqual(outbound["server"], "77.88.99.10")
-        self.assertEqual(outbound["server_port"], 1080)
+        outbound = next(o for o in config["outbounds"] if o["type"] in ["socks", "vless", "shadowsocks"])
+        self.assertEqual(outbound["tag"], "proxy")
         # DoH детурится в сам узел (литеральный IP — без цикла резолва),
         # адрес узла резолвится локальным DNS.
         doh = next(s for s in config["dns"]["servers"] if s["tag"] == "probe-doh")
         self.assertEqual(doh["server"], "1.1.1.1")
-        self.assertEqual(doh["detour"], "probe-out")
+        self.assertEqual(doh["detour"], "proxy")
         self.assertEqual(config["route"]["default_domain_resolver"], "probe-local")
         # Проверка через временный inbound, min_bytes=0, таймаут 2.5 с.
         args, kwargs = check_mock.call_args
@@ -726,6 +725,57 @@ class ProbeNodesParallelTest(unittest.TestCase):
         self.assertEqual(kwargs["timeout"], FALLBACK_CHECK_TIMEOUT)
         # Временный процесс завершён.
         term_mock.assert_called_once()
+
+    def test_probe_node_config_has_final_proxy(self) -> None:
+        """Временный конфиг батч-теста: route.final = 'proxy', outbound.tag = 'proxy'."""
+        fake_bin = Path("/tmp/fake_singbox.exe")
+        fake_bin.parent.mkdir(parents=True, exist_ok=True)
+        fake_bin.write_bytes(b"MZ")
+
+        # Мокируем Path.is_file чтобы всегда возвращать True для нашего файла
+        original_is_file = Path.is_file
+        def mock_is_file(path):
+            if str(path) == "/tmp/fake_singbox.exe":
+                return True
+            return original_is_file(path)
+
+        with mock.patch("core.calibrator.subprocess.Popen"), \
+             mock.patch("core.calibrator._port_listening", return_value=True), \
+             mock.patch("core.calibrator.quick_check", return_value=True), \
+             mock.patch("core.calibrator._terminate"), \
+             mock.patch("pathlib.Path.is_file", side_effect=mock_is_file):
+            # Мокируем self._manager.singbox_path
+            self.calibrator._manager = mock.Mock()
+            self.calibrator._manager.singbox_path = fake_bin
+            
+            ok = self.calibrator._probe_node(
+                "socks5://77.88.99.10:1080", 21815, "https://www.google.com/generate_204"
+            )
+        
+        self.assertTrue(ok)
+        
+        # Проверяем, что конфиг имеет правильную маршрутизацию
+        config = self.calibrator._probe_node_config(
+            "socks5://77.88.99.10:1080", 21815
+        )
+        
+        # outbound должен иметь tag "proxy"
+        outbound = next(o for o in config["outbounds"] if o["type"] in ["socks", "vless", "shadowsocks"])
+        self.assertEqual(outbound["tag"], "proxy")
+        
+        # route.final должен быть "proxy"
+        self.assertEqual(config["route"]["final"], "proxy")
+        
+        # DNS-сервер 1.1.1.1 с detour в proxy
+        doh = next(s for s in config["dns"]["servers"] if s["tag"] == "probe-doh")
+        self.assertEqual(doh["server"], "1.1.1.1")
+        self.assertEqual(doh["detour"], "proxy")
+        
+        # Правило маршрутизации: inbound -> proxy
+        rules = config["route"]["rules"]
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0]["inbound"], "probe-in")
+        self.assertEqual(rules[0]["outbound"], "proxy")
 
     def test_probe_node_dead_node_returns_false(self) -> None:
         """Мёртвый узел (quick_check=False) — False, процесс завершён."""

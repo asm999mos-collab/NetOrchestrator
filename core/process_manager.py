@@ -395,7 +395,7 @@ class ProcessManager:
             command: list[str] = []
             if needs_voice_only_winws(profiles):
                 # Гибридный режим: GLOBAL_ARGS покрывают и UDP STUN/RTC,
-                # и TCP-порты discord.media (2053/2083/2087/2096/8443),
+                # и TCP-порты discord.media (2053/2083/2087/2096,8443),
                 # которые фильтрует TCP-блок DISCORD_VOICE_UDP_ARGS.
                 command = [str(self.winws_path), *self._wf_tcp_args(telegram_active), *DISCORD_VOICE_UDP_ARGS]
                 if telegram_active:
