@@ -1,0 +1,20 @@
+# Виртуальное окружение
+.venv/
+
+# Артефакты сборки
+build/
+dist/
+dist_new/
+build_new/
+
+# Кэш Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Логи
+*.log
+
+# Локальные конфиги (не версионируются)
+configs/free_nodes.json
+configs/profiles.json

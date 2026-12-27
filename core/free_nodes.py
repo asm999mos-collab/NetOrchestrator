@@ -1,0 +1,313 @@
+"""Автопул публичных серверов (VLESS/Shadowsocks/SOCKS5) с GitHub для Шага 3.
+
+Когда пользователь не указал свой сервер в «Настройках» (``settings.fallback_url``
+пуст), Шаг 3 калибратора берёт публичные подписки с GitHub, фильтрует ссылки
+парсером :func:`core.settings.parse_fallback_url`, кэширует результат в
+``configs/free_nodes.json`` и отбирает самые быстрые живые узлы по TCP-RTT.
+
+* :func:`fetch_and_cache_nodes` — загрузка + кэш (``max_age_sec`` по умолчанию 6 ч);
+* :func:`pick_fastest_nodes` — параллельный TCP-пинг и сортировка по задержке.
+
+Ошибки сети не пробрасываются наружу: недоступный источник пропускается
+с warning, а при полном отсутствии узлов вызывающий код (калибратор)
+возвращает понятное сообщение.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import logging
+import socket
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+import httpx
+
+from .settings import parse_fallback_url
+
+log = logging.getLogger("netorchestrator.free_nodes")
+
+#: Проверенные публичные GitHub raw-источники со списками vless://, ss://,
+#: socks5:// узлов (plain-text построчно либо base64-подписки).
+FREE_NODE_SOURCES: tuple[str, ...] = (
+    "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt",
+    "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub2.txt",
+    "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub3.txt",
+    "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub4.txt",
+    "https://raw.githubusercontent.com/peasoft/NoMoreWalls/master/list_raw.txt",
+    "https://raw.githubusercontent.com/ebrasha/free-v2ray-public-list/refs/heads/main/all_extracted_configs.txt",
+    "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub",
+    "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/mix",
+    "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
+)
+
+#: Максимальный размер пула, сохраняемого в кэш (защита от гигантских подписок).
+MAX_POOL_SIZE = 300
+
+#: Таймаут одной загрузки источника, секунд.
+FETCH_TIMEOUT = 6.0
+
+#: Схемы, которые считаем валидной ссылкой узла.
+_NODE_SCHEMES = ("vless://", "ss://", "socks5://", "socks://", "socks5h://")
+
+#: Признаки серверов внутри РФ или Ирана: с таких узлов доступ к Telegram
+#: всё равно заблокирован (ТСПУ режет российские дата-центры, а Иран
+#: блокирует Telegram национально), поэтому они исключаются из автопула.
+_CENSORED_REGION_MARKERS: tuple[str, ...] = (
+    "🇷🇺", "🇮🇷",
+    "russia", "moscow", "iran", "tehran", "irancell", "hamrah",
+)
+
+#: Доменные зоны серверов внутри РФ / Ирана.
+_CENSORED_REGION_TLDS: tuple[str, ...] = (".ru", ".ir")
+
+
+def is_censored_region_node(url: str) -> bool:
+    """``True`` — ссылка указывает на сервер внутри РФ или Ирана.
+
+    Проверяются хост ссылки и фрагмент после ``#`` (там часто лежит
+    домен/подпись узла): флаги ``🇷🇺``/``🇮🇷``, слова ``russia``,
+    ``moscow``, ``iran``, ``tehran``, ``irancell``, ``hamrah`` и домены
+    в зонах ``.ru`` / ``.ir``.
+    """
+    lowered = (url or "").lower()
+    if any(marker in lowered for marker in _CENSORED_REGION_MARKERS):
+        return True
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    fragment = lowered.split("#", 1)[1] if "#" in lowered else ""
+    fragment_host = fragment.split("/")[0].split(":")[0].strip()
+    for candidate in (host, fragment_host):
+        if candidate and any(candidate.endswith(tld) for tld in _CENSORED_REGION_TLDS):
+            return True
+    return False
+
+
+# ----------------------------------------------------------------------
+# Разбор текста подписки
+# ----------------------------------------------------------------------
+def _decode_base64_subscription(text: str) -> str:
+    """Пробует base64-декодировать всю подписку (с выравниванием длины)."""
+    compact = "".join(text.split())
+    if not compact:
+        return ""
+    padding = "=" * (-len(compact) % 4)
+    try:
+        return base64.b64decode(compact + padding).decode("utf-8", errors="replace")
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return ""
+
+
+def extract_node_links(text: str) -> list[str]:
+    """Достаёт ссылки узлов из текста подписки (plain-text или base64).
+
+    Если в тексте нет ``://`` — считаем его base64-подпиской и декодируем.
+    Оставляет только строки со схемами vless/ss/socks5, отбрасывая мусор,
+    комментарии и дубликаты (порядок сохраняется).
+    """
+    if "://" not in text:
+        decoded = _decode_base64_subscription(text)
+        if decoded and "://" in decoded:
+            text = decoded
+
+    links: list[str] = []
+    seen: set[str] = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        lowered = line.lower()
+        if not lowered.startswith(_NODE_SCHEMES):
+            continue
+        if line in seen:
+            continue
+        seen.add(line)
+        links.append(line)
+    return links
+
+
+def filter_valid_nodes(links: list[str], limit: int = MAX_POOL_SIZE) -> list[str]:
+    """Оставляет только ссылки, которые ``parse_fallback_url`` парсит без ошибки."""
+    result: list[str] = []
+    seen: set[str] = set()
+    for link in links:
+        if link in seen:
+            continue
+        try:
+            outbound = parse_fallback_url(link)
+        except Exception:  # noqa: BLE001 - битая ссылка не должна ронять пул
+            outbound = None
+        if outbound is None:
+            continue
+        seen.add(link)
+        result.append(link)
+        if len(result) >= limit:
+            break
+    return result
+
+
+# ----------------------------------------------------------------------
+# Загрузка и кэш
+# ----------------------------------------------------------------------
+def _read_cache(cache_path: Path) -> list[str] | None:
+    """Читает кэш, если он существует и не старше ``max_age_sec``."""
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        return None
+    return [str(item) for item in nodes if isinstance(item, str) and item.strip()]
+
+
+def _cache_is_fresh(cache_path: Path, max_age_sec: int) -> bool:
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    raw = str(data.get("updated_at", ""))
+    if not raw:
+        return False
+    try:
+        moment = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    age = (datetime.now(timezone.utc) - moment).total_seconds()
+    return 0 <= age < max_age_sec
+
+
+def _write_cache(cache_path: Path, nodes: list[str]) -> None:
+    payload = {"updated_at": datetime.now(timezone.utc).isoformat(), "nodes": nodes}
+    tmp = cache_path.with_suffix(".json.tmp")
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(cache_path)
+    except OSError as exc:
+        log.warning("Не удалось сохранить кэш свободных узлов %s: %s", cache_path.name, exc)
+        tmp.unlink(missing_ok=True)
+
+
+def fetch_and_cache_nodes(
+    cache_path: Path,
+    force: bool = False,
+    max_age_sec: int = 21600,
+    sources: tuple[str, ...] | list[str] | None = None,
+) -> list[str]:
+    """Возвращает список ссылок узлов, обновляя кэш при необходимости.
+
+    * кэш существует, не старше ``max_age_sec`` и ``force=False`` — читаем его;
+    * иначе скачиваем все источники (недоступный пропускаем с warning),
+      фильтруем валидные ссылки (до ``MAX_POOL_SIZE``) и сохраняем JSON
+      ``{"updated_at": ..., "nodes": [...]}``.
+
+    Исключений не бросает: при полной недоступности сети возвращает
+    устаревший кэш (если он есть) или пустой список.
+    """
+    cache_path = Path(cache_path)
+    if not force and _cache_is_fresh(cache_path, max_age_sec):
+        cached = _read_cache(cache_path)
+        if cached:
+            log.debug("Кэш свободных узлов свежий: %d ссылок", len(cached))
+            return cached
+
+    urls = tuple(sources) if sources else FREE_NODE_SOURCES
+    collected: list[str] = []
+    seen: set[str] = set()
+    try:
+        with httpx.Client(timeout=FETCH_TIMEOUT, follow_redirects=True) as client:
+            for url in urls:
+                try:
+                    response = client.get(url)
+                    response.raise_for_status()
+                    text = response.text
+                except (httpx.HTTPError, OSError) as exc:
+                    log.warning("Источник свободных узлов недоступен (%s): %s", url, exc.__class__.__name__)
+                    continue
+                for link in extract_node_links(text):
+                    if is_censored_region_node(link):
+                        continue
+                    if link not in seen:
+                        seen.add(link)
+                        collected.append(link)
+    except OSError as exc:
+        log.warning("Не удалось скачать свободные узлы: %s", exc)
+
+    nodes = filter_valid_nodes(collected, limit=MAX_POOL_SIZE)
+    log.info("Свободные узлы: собрано %d валидных ссылок из %d источников", len(nodes), len(urls))
+    _write_cache(cache_path, nodes)
+    return nodes
+
+
+# ----------------------------------------------------------------------
+# Отбор самых быстрых живых узлов
+# ----------------------------------------------------------------------
+def node_endpoint(link: str) -> tuple[str, int] | None:
+    """``(host, port)`` из ссылки узла (vless/ss/socks5), иначе ``None``."""
+    try:
+        parsed = urlparse(link)
+    except ValueError:
+        return None
+    host = parsed.hostname
+    port = parsed.port
+    if not host or not port:
+        return None
+    return host, int(port)
+
+
+def _ping(link: str, timeout: float) -> tuple[str, float] | None:
+    """TCP-доступность узла; возвращает ``(link, rtt_sec)`` или ``None``."""
+    endpoint = node_endpoint(link)
+    if endpoint is None:
+        return None
+    host, port = endpoint
+    started = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return link, time.monotonic() - started
+    except OSError:
+        return None
+
+
+def pick_fastest_nodes(
+    nodes: list[str],
+    limit: int = 5,
+    timeout: float = 1.2,
+) -> list[str]:
+    """До ``limit`` самых быстрых живых ссылок (параллельный TCP-пинг).
+
+    Сортировка по минимальной задержке RTT; недоступные узлы отбрасываются.
+    """
+    if not nodes:
+        return []
+    workers = min(24, max(1, len(nodes)))
+    alive: list[tuple[str, float]] = []
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_ping, link, timeout) for link in nodes]
+        for future in as_completed(futures):
+            try:
+                result = future.result()
+            except Exception as exc:  # noqa: BLE001 - пинг не должен ронять отбор
+                log.debug("Пинг узла завершился ошибкой: %s", exc)
+                continue
+            if result is not None:
+                alive.append(result)
+
+    alive.sort(key=lambda item: item[1])
+    picked = [link for link, _ in alive[:limit]]
+    log.info("Отбор быстрых узлов: %d живых из %d проверенных", len(alive), len(nodes))
+    return picked
