@@ -191,12 +191,10 @@ class Profile:
 #: в сертификатах и SNI клиента, а ``domain_suffix`` в sing-box не
 #: покрывает «родственную» зону автоматически.
 DISCORD_DOMAINS: tuple[str, ...] = (
-    "discord.com", "discord.gg", "gateway.discord.gg",
-    "discordapp.com", "discordapp.net", "discord.media", "discordcdn.com",
-    "discordstatus.com", "discord-activities.com", "discordactivities.com",
-    "discordsays.com", "dis.gd", "discord.co", "discord.design", "discord.dev",
-    "discord.gift", "discord.gifts", "discord.new", "discord.store",
-    "discord.tools",
+    "discord.com", "discordapp.com", "discordapp.net", "discord.gg",
+    "discord.media", "discordcdn.com", "discord.co", "discord.gift",
+    "discord.gifts", "discord.new", "discord.store", "discord.dev",
+    "discordstatus.com", "dis.gd", "discordactivities.com", "discordsays.com",
 )
 
 #: Стратегия по умолчанию для Discord: ``ciadpi.exe --oob 1``.

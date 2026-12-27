@@ -1,20 +1,31 @@
 # Виртуальное окружение
 .venv/
+venv/
 
 # Артефакты сборки
 build/
 dist/
 dist_new/
 build_new/
+bin/
 
 # Кэш Python
 __pycache__/
 *.py[cod]
 *$py.class
+.cache/
+.pytest_cache/
 
-# Логи
+# Логи и временные файлы
 *.log
+*.tmp
 
 # Локальные конфиги (не версионируются)
-configs/free_nodes.json
-configs/profiles.json
+configs/
+
+# Тесты (не включаются в релиз)
+tests/
+
+# IDE
+.vscode/
+.idea/

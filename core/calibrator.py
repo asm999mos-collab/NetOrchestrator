@@ -924,7 +924,7 @@ class Calibrator:
                 executor.shutdown(wait=False, cancel_futures=True)
         return None
 
-    def _probe_node_config(self, node_url: str, port: int) -> dict:
+    def _build_probe_config(self, node_url: str, port: int) -> dict:
         """Создаёт временный конфиг sing-box для батч-теста одного узла."""
         outbound = parse_fallback_url(node_url)
         if outbound is None:
@@ -936,16 +936,24 @@ class Calibrator:
             "dns": {
                 "servers": [
                     {
-                        "tag": "probe-doh",
-                        "type": "https",
-                        "server": DOH_FALLBACK_IP,
-                        "server_port": 443,
-                        "path": "/dns-query",
+                        "tag": "dns_direct",
+                        "type": "udp",
+                        "server": "77.88.8.8",
+                    },
+                    {
+                        "tag": "dns_proxy",
+                        "type": "udp",
+                        "server": "1.1.1.1",
                         "detour": "proxy",
                     },
-                    {"tag": "probe-local", "type": "udp", "server": "1.1.1.1"},
                 ],
-                "final": "proxy",
+                "final": "dns_proxy",
+                "rules": [
+                    {
+                        "outbound": ["any"],
+                        "server": "dns_direct",
+                    },
+                ],
             },
             "inbounds": [
                 {
@@ -963,9 +971,6 @@ class Calibrator:
                 "rules": [{"inbound": "probe-in", "outbound": "proxy"}],
                 "final": "proxy",
                 "auto_detect_interface": True,
-                # Резолв адреса самого узла (если он доменный) — через
-                # локальный DNS: DoH детурится в узел, цикла резолва нет.
-                "default_domain_resolver": "probe-local",
             },
         }
 
@@ -993,7 +998,7 @@ class Calibrator:
         if outbound is None:
             log.debug("Батч-тест: URL узла не распознан: %s", node_url)
             return False
-        config = self._probe_node_config(node_url, port)
+        config = self._build_probe_config(node_url, port)
         
         singbox_path = getattr(self._manager, "singbox_path", None)
         if singbox_path is None or not Path(singbox_path).is_file():
