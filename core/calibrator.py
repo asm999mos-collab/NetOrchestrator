@@ -925,12 +925,27 @@ class Calibrator:
         return None
 
     def _build_probe_config(self, node_url: str, port: int) -> dict:
-        """Создаёт временный конфиг sing-box для батч-теста одного узла."""
+        """Создаёт временный конфиг sing-box для батч-теста одного узла.
+
+        Схема sing-box 1.12+/1.14 (проверено ``sing-box check``):
+
+        * в ``dns.rules`` поле ``outbound`` **удалено** в 1.12+ — правила
+          DNS не задаём вовсе; адрес прокси-сервера резолвится напрямую
+          через ``domain_resolver: "dns_direct"`` у outbound'ов, а запросы
+          целевого сайта (``api.telegram.org``) идут через ``dns_proxy``
+          (1.1.1.1) внутри туннеля;
+        * ``domain_resolver`` обязателен у **каждого** dialer-outbound
+          (и ``direct``, и ``proxy``) — без него 1.14 отказывается
+          запускаться (миграция 1.12 «outbound DNS rule items →
+          domain_resolver»);
+        * legacy-поле ``sniff`` у inbound удалено в 1.13 — сниффинг
+          вынесен в route-rule ``{"action": "sniff"}``.
+        """
         outbound = parse_fallback_url(node_url)
         if outbound is None:
             raise ValueError(f"Неподдерживаемый URL узла: {node_url}")
-        
-        outbound = {**outbound, "tag": "proxy"}
+
+        outbound = {**outbound, "tag": "proxy", "domain_resolver": "dns_direct"}
         return {
             "log": {"level": "warn", "timestamp": False},
             "dns": {
@@ -948,12 +963,6 @@ class Calibrator:
                     },
                 ],
                 "final": "dns_proxy",
-                "rules": [
-                    {
-                        "outbound": ["any"],
-                        "server": "dns_direct",
-                    },
-                ],
             },
             "inbounds": [
                 {
@@ -961,16 +970,16 @@ class Calibrator:
                     "tag": "probe-in",
                     "listen": "127.0.0.1",
                     "listen_port": port,
-                    "sniff": True,
                 },
             ],
             "outbounds": [
-                {"type": "direct", "tag": "direct"},
+                {"type": "direct", "tag": "direct", "domain_resolver": "dns_direct"},
                 outbound,
             ],
             "route": {
                 "rules": [
                     {"protocol": "dns", "action": "hijack-dns"},
+                    {"action": "sniff", "inbound": "probe-in"},
                     {"inbound": "probe-in", "outbound": "proxy"},
                 ],
                 "final": "proxy",
@@ -989,12 +998,12 @@ class Calibrator:
 
         Минимальный конфиг: один ``mixed``-inbound на ``127.0.0.1:<port>``
         и один outbound из :func:`parse_fallback_url`; весь трафик inbound
-        направляется в этот outbound. DoH-резолв детурится в сам узел
-        (сервер — литеральный IP :data:`DOH_FALLBACK_IP`, чтобы не было
-        цикла резолва), а адрес самого узла (если он доменный) резолвится
-        локальным DNS — иначе отравленный локальный DNS давал бы ложный
-        провал живого узла. Временный процесс sing-box завершается сразу
-        после проверки.
+        направляется в этот outbound. Адрес самого узла (если он доменный)
+        резолвится напрямую через ``domain_resolver: "dns_direct"``
+        (77.88.8.8) — иначе отравленный локальный DNS давал бы ложный
+        провал живого узла; запросы целевого сайта резолвит ``dns_proxy``
+        (1.1.1.1) внутри туннеля. Временный процесс sing-box завершается
+        сразу после проверки.
         """
         if self.cancel.is_set():
             return False

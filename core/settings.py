@@ -216,7 +216,11 @@ def _parse_vless(url: str, parsed) -> dict | None:
             tls["utls"] = {"enabled": True, "fingerprint": fingerprint}
 
         if security == "reality":
-            reality: dict = {"enabled": True, "public_key": params.get("pbk", "")}
+            # sing-box декодирует public_key как raw-base64 (без выравнивания):
+            # хвостовой «=» из ссылок GitHub-списков даёт FATAL
+            # "decode public_key: illegal base64 data" — снимаем выравнивание.
+            public_key = params.get("pbk", "").strip().rstrip("=")
+            reality: dict = {"enabled": True, "public_key": public_key}
             short_id = params.get("sid", "").strip()
             if short_id:
                 reality["short_id"] = short_id

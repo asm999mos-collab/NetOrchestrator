@@ -19,6 +19,7 @@ import base64
 import binascii
 import json
 import logging
+import re
 import socket
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -33,7 +34,9 @@ from .settings import parse_fallback_url
 log = logging.getLogger("netorchestrator.free_nodes")
 
 #: Проверенные публичные GitHub raw-источники со списками vless://, ss://,
-#: socks5:// узлов (plain-text построчно либо base64-подписки).
+#: socks5:// узлов (plain-text построчно либо base64-подписки). Свежие
+#: SOCKS5-списки (TheSpeedX/monosans/hookzof) отдают голые ``ip:port``
+#: строки — они преобразуются в ``socks5://ip:port`` при парсинге.
 FREE_NODE_SOURCES: tuple[str, ...] = (
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt",
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub2.txt",
@@ -44,6 +47,11 @@ FREE_NODE_SOURCES: tuple[str, ...] = (
     "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub",
     "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/mix",
     "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
+    # Свежие SOCKS5-списки (ip:port построчно) — для Telegram стабильнее
+    # перегруженных VLESS-узлов.
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
+    "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt",
 )
 
 #: Максимальный размер пула, сохраняемого в кэш (защита от гигантских подписок).
@@ -65,6 +73,36 @@ _CENSORED_REGION_MARKERS: tuple[str, ...] = (
 
 #: Доменные зоны серверов внутри РФ / Ирана.
 _CENSORED_REGION_TLDS: tuple[str, ...] = (".ru", ".ir")
+
+#: Голые строки ``ip:port`` из SOCKS5-списков GitHub (TheSpeedX, monosans,
+#: hookzof): четыре десятичных октета и порт 1-65535.
+_IP_PORT_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$")
+
+#: Схемы SOCKS-ссылок (для балансировки выборки в :func:`pick_fastest_nodes`).
+_SOCKS_SCHEMES: tuple[str, ...] = ("socks5://", "socks://", "socks5h://")
+
+
+def normalize_ip_port_line(line: str) -> str | None:
+    """Голая строка ``ip:port`` → ``socks5://ip:port``, иначе ``None``.
+
+    Списки SOCKS5-прокси на GitHub отдают построчно ``ip:port`` без схемы;
+    преобразуем их в валидную ссылку ``socks5://``. Проверяются октеты
+    (0-255) и диапазон порта (1-65535); пустые строки, комментарии и
+    мусор отбрасываются.
+    """
+    match = _IP_PORT_RE.match((line or "").strip())
+    if match is None:
+        return None
+    octets = [int(group) for group in match.groups()[:4]]
+    port = int(match.group(5))
+    if any(octet > 255 for octet in octets) or not (1 <= port <= 65535):
+        return None
+    return f"socks5://{match.group(1)}.{match.group(2)}.{match.group(3)}.{match.group(4)}:{port}"
+
+
+def is_socks_link(link: str) -> bool:
+    """``True`` — ссылка SOCKS5/socks/socks5h (для балансировки автопула)."""
+    return (link or "").lower().startswith(_SOCKS_SCHEMES)
 
 
 def is_censored_region_node(url: str) -> bool:
@@ -106,16 +144,23 @@ def _decode_base64_subscription(text: str) -> str:
 
 
 def extract_node_links(text: str) -> list[str]:
-    """Достаёт ссылки узлов из текста подписки (plain-text или base64).
+    """Достаёт ссылки узлов из текста подписки (plain-text, ``ip:port`` или base64).
 
-    Если в тексте нет ``://`` — считаем его base64-подпиской и декодируем.
+    Если в тексте нет ``://`` — сначала пробуем plain-список голых
+    ``ip:port`` строк (SOCKS5-подписки TheSpeedX/monosans/hookzof):
+    каждая валидная строка преобразуется в ``socks5://ip:port``. Если
+    ip:port-строк нет — считаем текст base64-подпиской и декодируем.
     Оставляет только строки со схемами vless/ss/socks5, отбрасывая мусор,
     комментарии и дубликаты (порядок сохраняется).
     """
     if "://" not in text:
-        decoded = _decode_base64_subscription(text)
-        if decoded and "://" in decoded:
-            text = decoded
+        converted = [normalize_ip_port_line(raw) for raw in text.splitlines()]
+        if any(item is not None for item in converted):
+            text = "\n".join(item for item in converted if item is not None)
+        else:
+            decoded = _decode_base64_subscription(text)
+            if decoded and "://" in decoded:
+                text = decoded
 
     links: list[str] = []
     seen: set[str] = set()
@@ -291,6 +336,13 @@ def pick_fastest_nodes(
     """До ``limit`` самых быстрых живых ссылок (параллельный TCP-пинг).
 
     Сортировка по минимальной задержке RTT; недоступные узлы отбрасываются.
+
+    Балансировка типов: живые узлы делятся на SOCKS5-группу
+    (``socks5://``/``socks://``/``socks5h://``) и группу VLESS/SS; в
+    выборку берётся по ``limit // 2`` самых быстрых из каждой (при
+    ``limit=50`` — по 25), остаток лимита добирается из групп по задержке.
+    Иначе свежие SOCKS5-списки с низкими RTT полностью вытесняли бы
+    VLESS/SS-узлы (или наоборот) из батч-теста Шага 3.
     """
     if not nodes:
         return []
@@ -308,6 +360,16 @@ def pick_fastest_nodes(
                 alive.append(result)
 
     alive.sort(key=lambda item: item[1])
-    picked = [link for link, _ in alive[:limit]]
-    log.info("Отбор быстрых узлов: %d живых из %d проверенных", len(alive), len(nodes))
+    socks = [link for link, _ in alive if is_socks_link(link)]
+    others = [link for link, _ in alive if not is_socks_link(link)]
+    quota = max(1, limit // 2)
+    picked = socks[:quota] + others[:quota]
+    if len(picked) < limit:
+        # Добираем остаток лимита из обеих групп (каждая уже отсортирована по RTT).
+        picked.extend((socks[quota:] + others[quota:])[: limit - len(picked)])
+    picked = picked[:limit]
+    log.info(
+        "Отбор быстрых узлов: %d живых из %d проверенных (socks5: %d, vless/ss: %d)",
+        len(alive), len(nodes), len(socks), len(others),
+    )
     return picked
