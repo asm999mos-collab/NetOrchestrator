@@ -85,7 +85,7 @@ ZAPRET_INIT_DELAY = 0.6
 BYEDPI_INIT_DELAY = 0.3
 
 #: Сколько лучших бесплатных узлов пробовать через sing-box на Шаге 3.
-FREE_NODE_CANDIDATES = 30
+FREE_NODE_CANDIDATES = 50
 #: Таймаут TCP-пинга одного бесплатного узла, секунд.
 FREE_NODE_PING_TIMEOUT = 1.2
 #: Таймаут HTTP-проверки одного узла через generate_204, секунд.
@@ -95,7 +95,7 @@ FREE_NODE_PING_TIMEOUT = 1.2
 FALLBACK_CHECK_TIMEOUT = 2.5
 #: Размер пачки параллельного батч-теста узлов Шага 3: по одному лёгкому
 #: временному sing-box на узел, все узлы пачки проверяются одновременно.
-FREE_NODE_BATCH_SIZE = 10
+FREE_NODE_BATCH_SIZE = 15
 #: Диапазон портов временных sing-box батч-теста Шага 3. Не пересекается
 #: с mixed-портом (10808) и диапазоном локальных портов ByeDPI (10810-10899).
 PROBE_PORT_START = 21810
@@ -961,6 +961,7 @@ class Calibrator:
                     "tag": "probe-in",
                     "listen": "127.0.0.1",
                     "listen_port": port,
+                    "sniff": True,
                 },
             ],
             "outbounds": [
@@ -968,7 +969,10 @@ class Calibrator:
                 outbound,
             ],
             "route": {
-                "rules": [{"inbound": "probe-in", "outbound": "proxy"}],
+                "rules": [
+                    {"protocol": "dns", "action": "hijack-dns"},
+                    {"inbound": "probe-in", "outbound": "proxy"},
+                ],
                 "final": "proxy",
                 "auto_detect_interface": True,
             },

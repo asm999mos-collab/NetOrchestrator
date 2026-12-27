@@ -204,7 +204,7 @@ DISCORD_DOMAINS: tuple[str, ...] = (
 #: по HTTP-эвристике на WebSocket-шлюзе — клиент застревал на «Ожидание
 #: подключения». ``ByeDPI --oob 1`` (out-of-band десинхронизация) вместе с
 #: маршрутом ``sing-box -> socks5 на ciadpi.exe`` проходит стабильно.
-DISCORD_STRATEGY: tuple[str, ...] = ("--oob", "1")
+DISCORD_STRATEGY: tuple[str, ...] = ("--oob", "1", "--split", "1", "--disorder", "1")
 
 #: Домены YouTube: основной сайт, короткие ссылки, видео-CDN (googlevideo),
 #: картинки (ytimg/ggpht/googleusercontent), Google-сервисы (auth, Play,
@@ -280,7 +280,39 @@ class ProfileStore:
                 log.info("Профилей нет — создаю предустановленный набор")
                 self._profiles = default_profiles()
                 self._save_locked()
+            self._sync_discord_defaults()
             return list(self._profiles)
+
+    def _sync_discord_defaults(self) -> None:
+        """Мягкая синхронизация дефолтных доменов и стратегии для встроенного профиля Discord.
+
+        Если в загруженном configs/profiles.json у профиля id == "discord" меньше доменов,
+        чем в DEFAULT_PROFILES, дополняем его недостающими из DISCORD_DOMAINS. Если
+        strategy_args == ["--oob", "1"] — обновляем на ["--oob", "1", "--split", "1", "--disorder", "1"].
+        Сохраняем файл, если были изменения.
+        """
+        discord_profile = next((p for p in self._profiles if p.id == "discord"), None)
+        if discord_profile is None:
+            return
+
+        changed = False
+        default_domains = set(DISCORD_DOMAINS)
+        current_domains = set(discord_profile.domains)
+
+        # Дополняем недостающие домены.
+        missing = default_domains - current_domains
+        if missing:
+            discord_profile.domains = list(discord_profile.domains) + list(missing)
+            changed = True
+
+        # Обновляем стратегию, если она старая.
+        if discord_profile.strategy_args == ["--oob", "1"]:
+            discord_profile.strategy_args = ["--oob", "1", "--split", "1", "--disorder", "1"]
+            changed = True
+
+        if changed:
+            log.info("Профиль Discord: синхронизированы дефолтные домены и стратегия")
+            self._save_locked()
 
     def all(self) -> list[Profile]:
         with self._lock:

@@ -79,8 +79,15 @@ echo [4/6] All 6 binaries are present.
 REM --- 5. PyInstaller --------------------------------------------------------
 echo [5/6] Building with PyInstaller ^(onedir, windowed, uac-admin^)...
 
+REM Kill any running instances that might lock files.
+taskkill /F /IM NetOrchestrator.exe /IM ciadpi.exe /IM winws.exe /IM sing-box.exe >nul 2>&1
+sc stop WinDivert >nul 2>&1
+
 if exist "%BUILD_DIR%" rmdir /s /q "%BUILD_DIR%"
 if exist "%OUT_DIR%" rmdir /s /q "%OUT_DIR%"
+
+REM If dist\NetOrchestrator still exists (locked by WinDivert64.sys), rename it.
+if exist "%OUT_DIR%" move /Y "%OUT_DIR%" "%OUT_DIR%_old_%RANDOM%" >nul 2>&1
 
 "%VENV_PY%" -m PyInstaller ^
     --noconfirm ^
