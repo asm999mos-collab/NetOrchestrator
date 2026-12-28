@@ -1,4 +1,4 @@
-"""Автопул публичных серверов (VLESS/Shadowsocks/SOCKS5) с GitHub для Шага 3.
+﻿"""Автопул публичных серверов (VLESS/Shadowsocks/SOCKS5) с GitHub для Шага 3.
 
 Когда пользователь не указал свой сервер в «Настройках» (``settings.fallback_url``
 пуст), Шаг 3 калибратора берёт публичные подписки с GitHub, фильтрует ссылки
@@ -38,11 +38,14 @@ log = logging.getLogger("netorchestrator.free_nodes")
 #: SOCKS5-списки (TheSpeedX/monosans/hookzof) отдают голые ``ip:port``
 #: строки — они преобразуются в ``socks5://ip:port`` при парсинге.
 FREE_NODE_SOURCES: tuple[str, ...] = (
-    # Приоритетный пул igareck/vpn-configs-from-russia: проверенные узлы
+    # Приоритетный пул igareck/vpn-configs-for-russia: проверенные узлы
     # с рабочими из РФ нодами (BLACK VLESS + белые CIDR/SNI-списки РФ).
-    "https://raw.githubusercontent.com/igareck/vpn-configs-from-russia/refs/heads/main/BLACK_VLESS_RUS.txt",
-    "https://raw.githubusercontent.com/igareck/vpn-configs-from-russia/refs/heads/main/WHITE-CIDR-RU-all.txt",
-    "https://raw.githubusercontent.com/igareck/vpn-configs-from-russia/refs/heads/main/WHITE-SNI-RU-all.txt",
+    # Прямые ссылки через /main/ (без /refs/heads/) — стабильнее и короче.
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_SS+All_RUS.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_SS_WEAK_DPI_RUS.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-all.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-SNI-RU-all.txt",
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt",
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub2.txt",
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub3.txt",
@@ -62,11 +65,14 @@ FREE_NODE_SOURCES: tuple[str, ...] = (
 #: Максимальный размер пула, сохраняемого в кэш (защита от гигантских подписок).
 MAX_POOL_SIZE = 300
 
+#: Квота узлов на каждый источник (защита от доминирования одного источника).
+PER_SOURCE_QUOTA = 60
+
 #: Таймаут одной загрузки источника, секунд.
 FETCH_TIMEOUT = 6.0
 
 #: Схемы, которые считаем валидной ссылкой узла.
-_NODE_SCHEMES = ("vless://", "ss://", "socks5://", "socks://", "socks5h://")
+_NODE_SCHEMES = ("vless://", "ss://", "socks5://", "socks://", "socks5h://", "vmess://")
 
 #: Признаки серверов внутри РФ или Ирана: с таких узлов доступ к Telegram
 #: всё равно заблокирован (ТСПУ режет российские дата-центры, а Иран
@@ -117,6 +123,9 @@ def is_censored_region_node(url: str) -> bool:
     домен/подпись узла): флаги ``🇷🇺``/``🇮🇷``, слова ``russia``,
     ``moscow``, ``iran``, ``tehran``, ``irancell``, ``hamrah`` и домены
     в зонах ``.ru`` / ``.ir``.
+
+    Для ``vmess://`` ссылок дополнительно проверяется поле ``ps`` внутри
+    base64-JSON (там может быть подпись узла с флагом или доменом).
     """
     lowered = (url or "").lower()
     if any(marker in lowered for marker in _CENSORED_REGION_MARKERS):
@@ -130,6 +139,28 @@ def is_censored_region_node(url: str) -> bool:
     for candidate in (host, fragment_host):
         if candidate and any(candidate.endswith(tld) for tld in _CENSORED_REGION_TLDS):
             return True
+
+    # Для vmess:// проверяем поле ps внутри base64-JSON.
+    if lowered.startswith("vmess://"):
+        import base64
+        import json
+
+        b64_part = url[len("vmess://"):].strip()
+        if b64_part:
+            padding = "=" * (-len(b64_part) % 4)
+            try:
+                decoded = base64.b64decode(b64_part + padding).decode("utf-8")
+                data = json.loads(decoded)
+                ps = (data.get("ps") or "").lower()
+                if any(marker in ps for marker in _CENSORED_REGION_MARKERS):
+                    return True
+                # Проверяем .ru/.ir в ps.
+                for candidate in (ps, ps.split("/")[0].split(":")[0].strip()):
+                    if candidate and any(candidate.endswith(tld) for tld in _CENSORED_REGION_TLDS):
+                        return True
+            except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+                pass  # Невалидный base64 — игнорируем.
+
     return False
 
 
@@ -288,12 +319,18 @@ def fetch_and_cache_nodes(
                 except (httpx.HTTPError, OSError) as exc:
                     log.warning("Источник свободных узлов недоступен (%s): %s", url, exc.__class__.__name__)
                     continue
+                source_count = 0
                 for link in extract_node_links(text):
                     if is_censored_region_node(link):
                         continue
                     if link not in seen:
                         seen.add(link)
                         collected.append(link)
+                        source_count += 1
+                        # Квота на источник: не более PER_SOURCE_QUOTA узлов из каждого.
+                        if source_count >= PER_SOURCE_QUOTA:
+                            log.debug("Источник %s достиг квоты %d узлов", url, PER_SOURCE_QUOTA)
+                            break
     except OSError as exc:
         log.warning("Не удалось скачать свободные узлы: %s", exc)
 

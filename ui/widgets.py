@@ -888,7 +888,7 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(10)
         self._fallback = QLineEdit(settings.fallback_url)
-        self._fallback.setPlaceholderText("vless://... / ss://... / socks5://host:port")
+        self._fallback.setPlaceholderText("vless://... / ss://... / vmess://... / socks5://host:port")
         self._doh = QLineEdit(settings.doh_url)
         self._doh.setPlaceholderText("https://cloudflare-dns.com/dns-query")
         self._mirror = QLineEdit(settings.github_mirror)

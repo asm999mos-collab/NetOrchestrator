@@ -158,6 +158,9 @@ def parse_fallback_url(url: str) -> dict | None:
     if scheme == "vless":
         return _parse_vless(url, parsed)
 
+    if scheme == "vmess":
+        return _parse_vmess(url)
+
     return None
 
 
@@ -242,6 +245,87 @@ def _parse_vless(url: str, parsed) -> dict | None:
     transport = _build_transport(params)
     if transport is not None:
         outbound["transport"] = transport
+
+    return outbound
+
+
+def _parse_vmess(url: str) -> dict | None:
+    """VMess outbound по схеме sing-box 1.11+ (V2RayN формат).
+
+    Ожидаемый формат: ``vmess://<base64_json>``.
+    Base64 декодируется с автодобавлением ``=`` для выравнивания.
+    Поддерживаются транспорты: tcp, ws, grpc, http, "" (пустой).
+    """
+    import base64
+    import json
+
+    if not url.startswith("vmess://"):
+        return None
+
+    # Извлекаем base64-часть после схемы.
+    b64_part = url[len("vmess://"):].strip()
+    if not b64_part:
+        return None
+
+    # Декодируем base64 с автодобавлением выравнивания.
+    padding = "=" * (-len(b64_part) % 4)
+    try:
+        decoded = base64.b64decode(b64_part + padding).decode("utf-8")
+        data = json.loads(decoded)
+    except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Invalid vmess:// base64 or JSON: {exc}") from exc
+
+    # Обязательные поля.
+    add = data.get("add", "").strip()
+    port = data.get("port")
+    id_ = data.get("id", "").strip()
+    if not add or not port or not id_:
+        raise ValueError("vmess:// missing required fields: add, port, or id")
+
+    try:
+        port = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"vmess:// invalid port: {port}") from exc
+
+    # Разрешённые транспорты.
+    net = (data.get("net") or "").strip().lower()
+    supported_transports = {"tcp", "ws", "grpc", "http", ""}
+    if net not in supported_transports:
+        raise ValueError(f"Unsupported vmess transport for sing-box 1.14+: {net}")
+
+    outbound: dict = {
+        "type": "vmess",
+        "tag": "fallback",
+        "uuid": id_,
+        "security": data.get("scy", "auto"),
+        "alter_id": int(data.get("aid", 0)),
+        "server": add,
+        "server_port": port,
+    }
+
+    # TLS (если tls == "tls").
+    tls_enabled = (data.get("tls") or "").strip().lower() == "tls"
+    if tls_enabled:
+        tls: dict = {
+            "enabled": True,
+            "server_name": data.get("sni") or data.get("host") or add,
+            "insecure": False,
+        }
+        fingerprint = (data.get("fp") or "").strip()
+        if fingerprint:
+            tls["utls"] = {"enabled": True, "fingerprint": fingerprint}
+        outbound["tls"] = tls
+
+    # Транспорт (если не tcp и не пустой).
+    if net and net != "tcp":
+        transport = _build_transport({
+            "type": net,
+            "path": data.get("path", ""),
+            "host": data.get("host", ""),
+            "serviceName": data.get("path", ""),  # для grpc
+        })
+        if transport is not None:
+            outbound["transport"] = transport
 
     return outbound
 

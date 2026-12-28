@@ -85,7 +85,7 @@ ZAPRET_INIT_DELAY = 0.6
 BYEDPI_INIT_DELAY = 0.3
 
 #: Сколько лучших бесплатных узлов пробовать через sing-box на Шаге 3.
-FREE_NODE_CANDIDATES = 50
+FREE_NODE_CANDIDATES = 100
 #: Таймаут TCP-пинга одного бесплатного узла, секунд.
 FREE_NODE_PING_TIMEOUT = 1.2
 #: Таймаут HTTP-проверки одного узла через generate_204, секунд.
@@ -95,7 +95,7 @@ FREE_NODE_PING_TIMEOUT = 1.2
 FALLBACK_CHECK_TIMEOUT = 2.5
 #: Размер пачки параллельного батч-теста узлов Шага 3: по одному лёгкому
 #: временному sing-box на узел, все узлы пачки проверяются одновременно.
-FREE_NODE_BATCH_SIZE = 15
+FREE_NODE_BATCH_SIZE = 25
 #: Диапазон портов временных sing-box батч-теста Шага 3. Не пересекается
 #: с mixed-портом (10808) и диапазоном локальных портов ByeDPI (10810-10899).
 PROBE_PORT_START = 21810
@@ -786,13 +786,19 @@ class Calibrator:
         """Шаг 3 без пользовательского сервера: автопул бесплатных узлов.
 
         Скачивает (или читает из кэша) публичные подписки GitHub, отбирает
-        топ-30 быстрых живых узлов и проверяет их **параллельными пачками**
+        топ-100 быстрых живых узлов и проверяет их **параллельными пачками**
         (:meth:`_probe_nodes_parallel`): для каждого узла пачки поднимается
         лёгкий временный sing-box, контрольный URL проверяется одновременно,
         временные процессы завершаются сразу. Первый прошедший узел
         сохраняется в ``profile.fallback_url``, профиль переводится на
         sing-box и основные движки перезапускаются **один раз** — весь Шаг 3
-        занимает 5–8 секунд вместо минут последовательных перезапусков.
+        занимает 10–12 секунд вместо минут последовательных перезапусков.
+
+        **Важно**: первые 60 кандидатов берутся **напрямую из приоритетных
+        узлов igareck без отсева по TCP-пингу** (чтобы живой VMess/VLESS с
+        пингом 120 мс не был выброшен из-за заглушек с пингом 20 мс!), а
+        остальные 40 добираются из быстрых по TCP-пингу узлов остальных
+        источников.
         """
         if self.cancel.is_set():
             return self._cancelled(profile.id)
@@ -812,8 +818,24 @@ class Calibrator:
             report(profile.id, message)
             return CalibrationResult(profile.id, False, ENGINE_SINGBOX, message)
 
-        report(profile.id, f"Шаг 3: автопул — {len(nodes)} узлов, отбираю быстрые…")
-        candidates = pick_fastest_nodes(nodes, limit=FREE_NODE_CANDIDATES, timeout=FREE_NODE_PING_TIMEOUT)
+        # Разделяем узлы на приоритетные (igareck) и остальные.
+        igareck_nodes = [n for n in nodes if "igareck/vpn-configs-for-russia" in n]
+        other_nodes = [n for n in nodes if "igareck/vpn-configs-for-russia" not in n]
+
+        # Первые 60 кандидатов — напрямую из igareck без TCP-пинга.
+        priority_candidates = igareck_nodes[:60]
+
+        # Остальные 40 — из быстрых по TCP-пингу узлов остальных источников.
+        remaining_slots = FREE_NODE_CANDIDATES - len(priority_candidates)
+        if remaining_slots > 0 and other_nodes:
+            report(profile.id, f"Шаг 3: автопул — {len(other_nodes)} узлов, отбираю быстрые…")
+            fast_others = pick_fastest_nodes(
+                other_nodes, limit=remaining_slots, timeout=FREE_NODE_PING_TIMEOUT
+            )
+        else:
+            fast_others = []
+
+        candidates = priority_candidates + fast_others
         if not candidates:
             message = (
                 "Шаг 3 невозможен: ни один публичный сервер не ответил на TCP-проверку. "
