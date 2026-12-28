@@ -255,16 +255,25 @@ LITTLE_GENIUS_DOMAINS: tuple[str, ...] = (
 )
 
 
+#: Ключевые домены Telegram: профиль обязан содержать все они, чтобы
+#: проверка Шага 3 шла по всем доменам, а не по одному.
+TELEGRAM_DOMAINS: tuple[str, ...] = (
+    "telegram.org",
+    "api.telegram.org",
+    "web.telegram.org",
+    "t.me",
+    "desktop.telegram.org",
+    "tdesktop.com",
+    "telegram.me",
+)
+
+
 def default_profiles() -> list[Profile]:
     """Предустановленные профили, создаваемые при первом запуске."""
     seeds = [
         ("YouTube / Браузер", [], list(YOUTUBE_DOMAINS)),
         ("RuTracker", [], ["rutracker.org", "rutracker.net"]),
-        ("Telegram", ["Telegram.exe"], [
-            "telegram.org", "t.me", "api.telegram.org",
-            "telegram.me", "telesco.pe", "tdesktop.com",
-            "telegra.ph", "cdn-telegram.org",
-        ]),
+        ("Telegram", ["Telegram.exe"], list(TELEGRAM_DOMAINS)),
         ("Discord", ["Discord.exe"], list(DISCORD_DOMAINS)),
         ("AlecaFrame", ["Warframe.x64.exe", "AlecaFrame.exe"], list(ALECAFRAME_DOMAINS)),
         ("Little Genius", ["Little Genius.exe", "LittleGenius.exe"], list(LITTLE_GENIUS_DOMAINS)),
@@ -324,7 +333,36 @@ class ProfileStore:
             self._sync_discord_defaults()
             self._sync_alecaframe_defaults()
             self._sync_little_genius_defaults()
+            self._sync_telegram_defaults()
             return list(self._profiles)
+
+    def _sync_telegram_defaults(self) -> None:
+        """Мягкая синхронизация ключевых доменов Telegram.
+
+        Существующий ``profiles.json`` на диске мог сохранить старый
+        укороченный список доменов Telegram — дополняем его всеми
+        ключевыми доменами из :data:`TELEGRAM_DOMAINS`, чтобы проверка
+        Шага 3 шла по всем доменам Telegram, а не по одному.
+        """
+        telegram_profile = next(
+            (p for p in self._profiles if p.id == "telegram" or p.name.strip().lower() == "telegram"),
+            None,
+        )
+        if telegram_profile is None:
+            return
+
+        changed = False
+        default_domains = set(TELEGRAM_DOMAINS)
+        current_domains = {d.lower() for d in telegram_profile.domains}
+
+        missing = default_domains - current_domains
+        if missing:
+            telegram_profile.domains = list(telegram_profile.domains) + sorted(missing)
+            changed = True
+
+        if changed:
+            log.info("Профиль Telegram: синхронизированы все ключевые домены")
+            self._save_locked()
 
     def _sync_discord_defaults(self) -> None:
         """Мягкая синхронизация дефолтных доменов и стратегии для встроенного профиля Discord.

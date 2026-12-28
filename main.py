@@ -1,4 +1,4 @@
-"""NetOrchestrator — точка входа.
+"""DPN — точка входа.
 
 Проверяет права администратора, затем единственный экземпляр приложения,
 инициализирует очистку среды и запускает GUI. При любом завершении добивает
@@ -28,7 +28,7 @@ PROFILES_FILE = CONFIGS_DIR / "profiles.json"
 SETTINGS_FILE = CONFIGS_DIR / "settings.json"
 PROXY_BACKUP_FILE = CONFIGS_DIR / "proxy_backup.json"
 
-SINGLE_INSTANCE_KEY = "NetOrchestrator_SingleInstance"
+SINGLE_INSTANCE_KEY = "DPN_SingleInstance"
 
 
 def setup_logging() -> None:
@@ -94,8 +94,8 @@ def acquire_single_instance(qapplication) -> bool:
     if guard.attach():
         QMessageBox.warning(
             None,
-            "NetOrchestrator уже запущен",
-            "NetOrchestrator уже работает в другом окне.\n"
+            "DPN уже запущен",
+            "DPN уже работает в другом окне.\n"
             "Повторный запуск не выполняется: это могло бы остановить "
             "движки обхода DPI.",
         )
@@ -104,7 +104,7 @@ def acquire_single_instance(qapplication) -> bool:
         # Другая копия успела создаться между attach() и create().
         QMessageBox.warning(
             None,
-            "NetOrchestrator уже запущен",
+            "DPN уже запущен",
             "Не удалось захватить единственный экземпляр приложения.",
         )
         return False
@@ -124,7 +124,7 @@ def relaunch_as_admin() -> bool:
         None,
         "Требуются права администратора",
         "Для управления трафиком (WinDivert) нужны права администратора.\n\n"
-        "Перезапустить NetOrchestrator от администратора?",
+        "Перезапустить DPN от администратора?",
         QMessageBox.Yes | QMessageBox.No,
         QMessageBox.Yes,
     )
@@ -153,10 +153,12 @@ def main() -> int:
     from core.settings import SettingsStore
     from core.updater import Updater
     from ui.main_window import MainWindow
+    from ui.widgets import create_dpn_icon
 
     app = QApplication(sys.argv)
-    app.setApplicationName("NetOrchestrator")
-    app.setOrganizationName("NetOrchestrator")
+    app.setApplicationName("DPN")
+    app.setOrganizationName("DPN")
+    app.setWindowIcon(create_dpn_icon())
     # Закрытие окна не должно убивать процесс: он живёт в системном трее.
     app.setQuitOnLastWindowClosed(False)
 

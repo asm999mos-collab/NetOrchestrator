@@ -9,8 +9,10 @@ import shiboken6
 from PySide6.QtCore import QThreadPool, QPointF, QRectF, Qt, Signal, Slot
 from PySide6.QtGui import (
     QColor,
+    QIcon,
     QLinearGradient,
     QPainter,
+    QPainterPath,
     QPaintEvent,
     QPen,
     QPixmap,
@@ -25,6 +27,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -427,6 +430,111 @@ def _safe_emit(dialog: QWidget, signal, *args) -> None:
         log.debug("Диалог уже закрыт — сигнал не отправлен")
 
 
+# ----------------------------------------------------------------------
+# Фирменный логотип DPN: буква «D» в стиле Magnitude Dark
+# ----------------------------------------------------------------------
+#: Все размеры для multi-size ``assets/dpn.ico``.
+DPN_ICON_SIZES: tuple[int, ...] = (16, 24, 32, 48, 64, 128, 256)
+
+
+def _paint_dpn_pixmap(size: int) -> QPixmap:
+    """Рисует фирменную иконку DPN заданного размера.
+
+    Дизайн: тёмный скруглённый квадрат ``#0B0D11`` с тонкой светящейся
+    бело-голубой рамкой (градиент ``#BAE6FD`` → ``#3B82F6``), внутри —
+    стилизованная геометрическая буква **D** в виде технологичного щита/
+    контура с вертикальной световой гранью слева и градиентной заливкой
+    от ледяного белого ``#F0F9FF`` через ``#60A5FA`` к ``#2563EB``.
+    """
+    pixmap = QPixmap(size, size)
+    pixmap.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+
+    s = size / 256.0  # масштаб от эталонной сетки 256×256
+
+    # 1. Тёмный скруглённый квадрат #0B0D11.
+    rect = QRectF(8 * s, 8 * s, 240 * s, 240 * s)
+    radius = 52 * s
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor("#0B0D11"))
+    painter.drawRoundedRect(rect, radius, radius)
+
+    # 2. Тонкая светящаяся бело-голубая рамка #BAE6FD -> #3B82F6.
+    border_pen = QPen(QColor("#BAE6FD"), max(2.0 * s, 1.0))
+    border_pen.setCosmetic(False)
+    painter.setPen(border_pen)
+    painter.setBrush(Qt.NoBrush)
+    painter.drawRoundedRect(rect, radius, radius)
+
+    # 3. Буква D — технологичный щит/контур с вертикальной световой гранью.
+    #    Внешний контур: вертикальная левая грань + скруглённый правый край.
+    d_path = QPainterPath()
+    left = 78 * s
+    top = 56 * s
+    right = 196 * s
+    bottom = 200 * s
+    d_path.moveTo(left, top)
+    d_path.lineTo(128 * s, top)
+    d_path.cubicTo(176 * s, top, right, 92 * s, right, 128 * s)
+    d_path.cubicTo(right, 164 * s, 176 * s, bottom, 128 * s, bottom)
+    d_path.lineTo(left, bottom)
+    d_path.closeSubpath()
+
+    # Внутренний вырез (делает букву D полой).
+    hole = QPainterPath()
+    hole.addRoundedRect(QRectF(104 * s, 82 * s, 66 * s, 92 * s), 26 * s, 26 * s)
+    d_path = d_path.subtracted(hole)
+
+    # Градиентная заливка: ледяной белый -> голубой -> индиго.
+    fill = QLinearGradient(QPointF(left, top), QPointF(right, bottom))
+    fill.setColorAt(0.0, QColor("#F0F9FF"))
+    fill.setColorAt(0.5, QColor("#60A5FA"))
+    fill.setColorAt(1.0, QColor("#2563EB"))
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(fill)
+    painter.drawPath(d_path)
+
+    # 4. Вертикальная световая грань слева буквы D.
+    painter.setBrush(QColor("#F0F9FF"))
+    painter.drawRoundedRect(QRectF(78 * s, 56 * s, 14 * s, 144 * s), 7 * s, 7 * s)
+
+    painter.end()
+    return pixmap
+
+
+def create_dpn_icon(size: int = 256) -> QIcon:
+    """Фирменная иконка приложения DPN (буква «D» в стиле Magnitude Dark).
+
+    Возвращает :class:`QIcon` со всеми стандартными размерами
+    (16, 24, 32, 48, 64, 128, 256 px) — подходит и для главного окна,
+    и для системного трея, и для ``--icon`` при сборке PyInstaller.
+    """
+    icon = QIcon()
+    for icon_size in DPN_ICON_SIZES:
+        icon.addPixmap(_paint_dpn_pixmap(icon_size))
+    # Одиночный размер тоже добавляем (для нестандартных DPI).
+    if size not in DPN_ICON_SIZES:
+        icon.addPixmap(_paint_dpn_pixmap(size))
+    return icon
+
+
+def save_dpn_icon(path: Path | str | None = None) -> Path:
+    """Сохраняет ``assets/dpn.ico`` со всеми размерами 16–256 px.
+
+    Возвращает путь к созданному файлу. Используется ``build.bat``
+    (через ``scripts/write_build_bat.py``) перед сборкой PyInstaller.
+    """
+    if path is None:
+        path = Path(__file__).resolve().parent.parent / "assets" / "dpn.ico"
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pixmap = _paint_dpn_pixmap(max(DPN_ICON_SIZES))
+    if not pixmap.save(str(path), "ICO"):
+        raise OSError(f"Не удалось сохранить иконку: {path}")
+    return path
+
+
 class ServiceIconWidget(QWidget):
     """Фирменная векторная иконка сервиса 34×34 px (скруглённый квадрат 9 px).
 
@@ -796,6 +904,30 @@ class AppCard(QFrame):
         for child in self.findChildren(QLabel):
             child.style().unpolish(child)
             child.style().polish(child)
+        self._apply_active_state(bool(self.property("cardEnabled")))
+
+    def _apply_active_state(self, active: bool) -> None:
+        """Полная ледяная обводка активной карточки + мягкое свечение.
+
+        При ``active=True`` навешивает :class:`QGraphicsDropShadowEffect`
+        с бело-голубым цветом ``QColor(135, 206, 255, 130)`` (blurRadius=22,
+        смещения 0/0) — карточка красиво светится по всему периметру в
+        стиле Magnitude Dark. При ``active=False`` эффект отключается.
+        """
+        if active:
+            glow = QGraphicsDropShadowEffect(self)
+            glow.setColor(QColor(135, 206, 255, 130))
+            glow.setBlurRadius(22)
+            glow.setXOffset(0)
+            glow.setYOffset(0)
+            self.setGraphicsEffect(glow)
+        else:
+            self.setGraphicsEffect(None)
+
+    def set_active(self, active: bool) -> None:
+        """Публичный вход: включает/выключает активное состояние карточки."""
+        self.setProperty("cardEnabled", active)
+        self._sync_style()
 
     def set_enabled(self, enabled: bool) -> None:
         """Синхронизирует состояние из хранилища без эмиссии сигнала."""
@@ -1074,7 +1206,7 @@ class SettingsDialog(QDialog):
     Этап 4А-2:
     * галочка «Блокировать QUIC (UDP 443) для браузерных доменов»;
     * галочка «Запускать вместе с Windows (без запроса UAC)» — управляет
-      задачей ``NetOrchestrator`` Планировщика заданий Windows в фоновом
+      задачей ``DPN`` Планировщика заданий Windows в фоновом
       потоке, результат выводится в статус-метку диалога;
     * кнопки «Экспорт настроек…» / «Импорт настроек…» — единый JSON-файл
       ``{"version": 1, "settings": ..., "profiles": ...}``.
@@ -1172,7 +1304,7 @@ class SettingsDialog(QDialog):
 
         self._autostart_check = QCheckBox("Запускать вместе с Windows (без запроса UAC)")
         self._autostart_check.setToolTip(
-            "Создаёт задачу «NetOrchestrator» в Планировщике заданий Windows "
+            "Создаёт задачу «DPN» в Планировщике заданий Windows "
             "с запуском при входе в систему от имени администратора."
         )
         self._autostart_check.toggled.connect(self._on_autostart_toggled)
@@ -1351,7 +1483,7 @@ class SettingsDialog(QDialog):
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Экспорт настроек",
-            "netorchestrator-settings.json",
+            "dpn-settings.json",
             "JSON (*.json)",
         )
         if not path:

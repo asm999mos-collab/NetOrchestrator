@@ -105,16 +105,19 @@ QFrame#AppCard {{
     border-radius: 12px;
 }}
 
-/* Активная карточка: аккуратная акцентная рамка + лёгкое свечение верхней
-   границы (имитируется тонкой изумрудной линией по верхнему краю). */
+/* Активная карточка: полная ледяная бело-голубая рамка вокруг всего
+   периметра (свечение по контуру добавляет QGraphicsDropShadowEffect
+   в AppCard._apply_active_state). */
 QFrame#AppCard[cardEnabled="true"] {{
-    border: 1px solid {ACCENT_HOVER};
-    border-top: 2px solid {SUCCESS};
+    border: 1.5px solid #CBE7FF;
+    background-color: #151B27;
+    border-radius: 12px;
 }}
 
 QFrame#AppCard[cardEnabled="true"]:hover {{
-    border: 1px solid {ACCENT_HOVER};
-    border-top: 2px solid {SUCCESS};
+    border: 1.5px solid #CBE7FF;
+    background-color: #151B27;
+    border-radius: 12px;
 }}
 
 QLabel#CardTitle {{

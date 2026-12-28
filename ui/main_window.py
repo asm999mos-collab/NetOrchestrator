@@ -1,4 +1,4 @@
-"""Главное окно NetOrchestrator: карточки, системный трей, watchdog и апдейтер."""
+"""Главное окно DPN: карточки, системный трей, watchdog и апдейтер."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ from core.settings import SettingsStore
 from core.updater import Updater
 from core.watchdog import Watchdog
 from ui.styles import APP_STYLESHEET
-from ui.widgets import AddAppDialog, AppCard, EditAppDialog, SettingsDialog
+from ui.widgets import AddAppDialog, AppCard, EditAppDialog, SettingsDialog, create_dpn_icon
 
 log = logging.getLogger("netorchestrator.ui")
 
@@ -48,20 +48,8 @@ def proxy_endpoint(settings_store: SettingsStore) -> str:
 
 
 def make_tray_icon() -> QIcon:
-    """Иконка трея рисуется на месте — внешний ресурс не нужен."""
-    pixmap = QPixmap(64, 64)
-    pixmap.fill(QColor(0, 0, 0, 0))
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.Antialiasing)
-    painter.setBrush(QColor("#1E2229"))
-    painter.setPen(QColor("#00E5FF"))
-    painter.drawRoundedRect(4, 4, 56, 56, 14, 14)
-    painter.setPen(QColor("#00E5FF"))
-    font = QFont("Segoe UI", 26, QFont.Bold)
-    painter.setFont(font)
-    painter.drawText(pixmap.rect(), Qt.AlignCenter, "N")
-    painter.end()
-    return QIcon(pixmap)
+    """Иконка трея: фирменный логотип DPN (буква «D» в стиле Magnitude Dark)."""
+    return create_dpn_icon()
 
 
 class _EngineWorker(QObject):
@@ -224,7 +212,8 @@ class MainWindow(QMainWindow):
             is_busy=lambda profile_id: profile_id in self._busy_profiles,
         )
 
-        self.setWindowTitle("NetOrchestrator")
+        self.setWindowTitle("DPN")
+        self.setWindowIcon(create_dpn_icon())
         self.resize(1080, 720)
         self.setMinimumSize(860, 560)
         self.setStyleSheet(APP_STYLESHEET)
@@ -297,7 +286,7 @@ class MainWindow(QMainWindow):
 
         titles = QVBoxLayout()
         titles.setSpacing(2)
-        name = QLabel("NetOrchestrator")
+        name = QLabel("DPN")
         name.setObjectName("AppName")
         subtitle = QLabel("Управление DPI-обходом и профилями трафика")
         subtitle.setObjectName("AppSubtitle")
@@ -351,10 +340,10 @@ class MainWindow(QMainWindow):
             return
 
         self._tray = QSystemTrayIcon(make_tray_icon(), self)
-        self._tray.setToolTip("NetOrchestrator")
+        self._tray.setToolTip("DPN")
 
         menu = QMenu(self)
-        open_action = menu.addAction("Открыть NetOrchestrator")
+        open_action = menu.addAction("Открыть DPN")
         open_action.triggered.connect(self._restore_from_tray)
         menu.addSeparator()
         copy_action = menu.addAction(f"Скопировать прокси ({proxy_endpoint(self._settings)})")
@@ -788,7 +777,7 @@ class MainWindow(QMainWindow):
         log.info(message)
         self.statusBar().showMessage(message, 8000)
         if self._tray is not None and not self.isVisible():
-            self._tray.showMessage("NetOrchestrator", message, QIcon(), 4000)
+            self._tray.showMessage("DPN", message, QIcon(), 4000)
 
     def notify(self, message: str) -> None:
         """Публичный вход для фоновых сервисов (апдейтер, watchdog)."""
@@ -805,7 +794,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             self.hide()
             self._tray.showMessage(
-                "NetOrchestrator",
+                "DPN",
                 "Приложение свёрнуто в трей. «Выход» — в контекстном меню значка.",
                 QIcon(),
                 3000,

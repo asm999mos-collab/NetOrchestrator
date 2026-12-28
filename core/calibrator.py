@@ -168,6 +168,19 @@ DISCORD_PROBE_URLS: tuple[str, ...] = (
     "https://discord.gg",
     "https://discord.com/api/v9/gateway",
 )
+#: Контрольные URL Telegram для Шага 3: узел считается живым, если
+#: отвечает хотя бы ``api.telegram.org`` и один из ``t.me`` /
+#: ``web.telegram.org`` (проверка по всем ключевым доменам Telegram,
+#: а не по одному URL).
+TELEGRAM_PROBE_URLS: tuple[str, ...] = (
+    "https://api.telegram.org",
+    "https://web.telegram.org",
+    "https://t.me",
+)
+#: Обязательный якорь Telegram: без него узел не считается живым.
+TELEGRAM_REQUIRED_URL = "https://api.telegram.org"
+#: Альтернативные URL Telegram: достаточно ответить хотя бы одному.
+TELEGRAM_ALT_URLS: tuple[str, ...] = ("https://t.me", "https://web.telegram.org")
 #: Служебные/технические домены, исключаемые из probe-URL не-YouTube
 #: профилей: без параметров видео они неинформативны, а wildcard-домены
 #: (``*.l.google.com``) вообще не являются хостами.
@@ -243,6 +256,12 @@ def select_probe_urls(profile: Profile) -> list[str]:
     is_discord = any("discord" in h for h in hosts)
     if is_discord:
         return list(DISCORD_PROBE_URLS)
+
+    # Telegram: проверка по всем ключевым доменам — api.telegram.org
+    # обязателен, web.telegram.org и t.me подтверждают живой туннель.
+    is_telegram = any("telegram" in h or h == "t.me" for h in hosts)
+    if is_telegram:
+        return list(TELEGRAM_PROBE_URLS)
 
     # Остальные профили: отбрасываем wildcard и служебные домены.
     hosts = [h for h in hosts if not _is_service_host(h)]
@@ -987,10 +1006,10 @@ class Calibrator:
         он возвращается немедленно (ожидание остальных воркеров не
         блокирует; они сами завершают свои временные sing-box).
         """
-        probe_url = (
-            "https://api.telegram.org"
+        probe_urls = (
+            list(TELEGRAM_PROBE_URLS)
             if is_telegram_profile(profile)
-            else "https://www.google.com/generate_204"
+            else ["https://www.google.com/generate_204"]
         )
         used_ports: set[int] = set()
         for start in range(0, len(candidates), batch_size):
@@ -1016,7 +1035,7 @@ class Calibrator:
             executor = ThreadPoolExecutor(max_workers=len(tasks))
             try:
                 futures = {
-                    executor.submit(self._probe_node, node, port, probe_url, found): node
+                    executor.submit(self._probe_node, node, port, probe_urls, found): node
                     for node, port in tasks
                 }
                 for future in as_completed(futures):
@@ -1103,20 +1122,18 @@ class Calibrator:
         self,
         node_url: str,
         port: int,
-        probe_url: str,
+        probe_urls: list[str] | str,
         found_event: threading.Event | None = None,
     ) -> bool:
         """Один узел через лёгкий временный sing-box: ``True`` — живой.
 
-        Минимальный конфиг: один ``mixed``-inbound на ``127.0.0.1:<port>``
-        и один outbound из :func:`parse_fallback_url`; весь трафик inbound
-        направляется в этот outbound. Адрес самого узла (если он доменный)
-        резолвится напрямую через ``domain_resolver: "dns_direct"``
-        (77.88.8.8) — иначе отравленный локальный DNS давал бы ложный
-        провал живого узла; запросы целевого сайта резолвит ``dns_proxy``
-        (1.1.1.1) внутри туннеля. Временный процесс sing-box завершается
-        сразу после проверки.
+        Проверка идёт по **набору** контрольных URL: для Telegram-профилей
+        узел считается успешным, если отвечает хотя бы ``api.telegram.org``
+        и один из ``t.me`` / ``web.telegram.org`` без таймаута (иначе —
+        достаточно одного URL).
         """
+        if isinstance(probe_urls, str):
+            probe_urls = [probe_urls]
         if self.cancel.is_set():
             return False
         outbound = parse_fallback_url(node_url)
@@ -1168,11 +1185,8 @@ class Calibrator:
                 )
                 return False
 
-            return quick_check(
-                probe_url,
-                proxy_url=f"socks5h://127.0.0.1:{port}",
-                timeout=FALLBACK_CHECK_TIMEOUT,
-                min_bytes=0,
+            return self._check_probe_urls(
+                probe_urls, f"socks5h://127.0.0.1:{port}"
             )
         except OSError as exc:
             log.debug("Батч-тест узла %s: ошибка запуска: %s", node_url, exc)
@@ -1182,6 +1196,51 @@ class Calibrator:
                 _terminate(proc)
             if tmp_dir is not None:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _check_probe_urls(self, probe_urls: list[str], proxy_url: str) -> bool:
+        """Проверка набора контрольных URL через один прокси.
+
+        Для Telegram-профиля (несколько URL) узел считается успешным, если
+        отвечает хотя бы ``api.telegram.org`` **и** один из
+        ``t.me`` / ``web.telegram.org`` без таймаута. Для одиночного URL —
+        достаточно его ответа.
+        """
+        if len(probe_urls) == 1:
+            return quick_check(
+                probe_urls[0],
+                proxy_url=proxy_url,
+                timeout=FALLBACK_CHECK_TIMEOUT,
+                min_bytes=0,
+            )
+        required = [u for u in probe_urls if u == TELEGRAM_REQUIRED_URL]
+        alternatives = [u for u in probe_urls if u in TELEGRAM_ALT_URLS]
+        others = [u for u in probe_urls if u != TELEGRAM_REQUIRED_URL and u not in TELEGRAM_ALT_URLS]
+        if required and alternatives:
+            with ThreadPoolExecutor(max_workers=len(probe_urls)) as executor:
+                required_future = executor.submit(
+                    quick_check, required[0], proxy_url=proxy_url,
+                    timeout=FALLBACK_CHECK_TIMEOUT, min_bytes=0,
+                )
+                alt_futures = [
+                    executor.submit(
+                        quick_check, url, proxy_url=proxy_url,
+                        timeout=FALLBACK_CHECK_TIMEOUT, min_bytes=0,
+                    )
+                    for url in alternatives
+                ]
+                if not required_future.result():
+                    return False
+                return any(f.result() for f in alt_futures)
+        # Общий случай: все URL должны ответить.
+        with ThreadPoolExecutor(max_workers=len(probe_urls)) as executor:
+            futures = [
+                executor.submit(
+                    quick_check, url, proxy_url=proxy_url,
+                    timeout=FALLBACK_CHECK_TIMEOUT, min_bytes=0,
+                )
+                for url in probe_urls
+            ]
+            return all(f.result() for f in futures)
 
     def _free_nodes_cache_path(self) -> Path:
         """Путь кэша configs/free_nodes.json (frozen-совместимо)."""
@@ -1293,14 +1352,9 @@ class Calibrator:
         (200/302/404 — всё валидно). Для остальных профилей —
         ``generate_204`` (204, 0 байт).
         """
-        probe_url = (
-            "https://api.telegram.org"
+        probe_urls = (
+            list(TELEGRAM_PROBE_URLS)
             if is_telegram_profile(profile)
-            else "https://www.google.com/generate_204"
+            else ["https://www.google.com/generate_204"]
         )
-        return quick_check(
-            probe_url,
-            proxy_url=f"socks5h://127.0.0.1:{mixed_port}",
-            timeout=timeout,
-            min_bytes=0,
-        )
+        return self._check_probe_urls(probe_urls, f"socks5h://127.0.0.1:{mixed_port}")
