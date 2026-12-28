@@ -300,6 +300,14 @@ def default_profiles() -> list[Profile]:
             # -o1 -s1 -r1+s -r-5+se (см. BYEDPI_PRESETS[0]).
             profile.active_engine = ENGINE_BYEDPI
             profile.strategy_args = list(YOUTUBE_STRATEGY)
+        elif name == "Telegram":
+            # Telegram обходится СТРОГО через sing-box (туннель): DPI-движки
+            # (Zapret/ByeDPI) не снимают блокировку MTProto/TLS, а гибрид
+            # только ломает маршрутизацию. Стратегия не нужна — движок
+            # туннелирует весь трафик профиля через выбранный узел.
+            profile.active_engine = ENGINE_SINGBOX
+            profile.hybrid_mode = False
+            profile.strategy_args = []
         profiles.append(profile)
     return profiles
 
@@ -337,12 +345,18 @@ class ProfileStore:
             return list(self._profiles)
 
     def _sync_telegram_defaults(self) -> None:
-        """Мягкая синхронизация ключевых доменов Telegram.
+        """Мягкая синхронизация ключевых доменов и движка Telegram.
 
         Существующий ``profiles.json`` на диске мог сохранить старый
         укороченный список доменов Telegram — дополняем его всеми
         ключевыми доменами из :data:`TELEGRAM_DOMAINS`, чтобы проверка
         Шага 3 шла по всем доменам Telegram, а не по одному.
+
+        Миграция движка: Telegram обходится СТРОГО через sing-box. Если
+        сохранённый профиль сидит на DPI-движке (zapret/byedpi) или в
+        гибридном режиме — переводим его на ``active_engine="singbox"``,
+        ``hybrid_mode=False`` и пустую стратегию, иначе трафик Telegram
+        уходит мимо туннеля и не открывается.
         """
         telegram_profile = next(
             (p for p in self._profiles if p.id == "telegram" or p.name.strip().lower() == "telegram"),
@@ -360,8 +374,19 @@ class ProfileStore:
             telegram_profile.domains = list(telegram_profile.domains) + sorted(missing)
             changed = True
 
+        # Миграция: Telegram только на sing-box, без гибрида и DPI-стратегий.
+        if (
+            telegram_profile.active_engine != ENGINE_SINGBOX
+            or telegram_profile.hybrid_mode
+            or telegram_profile.strategy_args
+        ):
+            telegram_profile.active_engine = ENGINE_SINGBOX
+            telegram_profile.hybrid_mode = False
+            telegram_profile.strategy_args = []
+            changed = True
+
         if changed:
-            log.info("Профиль Telegram: синхронизированы все ключевые домены")
+            log.info("Профиль Telegram: синхронизированы домены и режим sing-box")
             self._save_locked()
 
     def _sync_discord_defaults(self) -> None:

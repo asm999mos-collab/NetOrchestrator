@@ -168,18 +168,21 @@ DISCORD_PROBE_URLS: tuple[str, ...] = (
     "https://discord.gg",
     "https://discord.com/api/v9/gateway",
 )
-#: Контрольные URL Telegram для Шага 3: узел считается живым, если
-#: отвечает хотя бы ``api.telegram.org`` и один из ``t.me`` /
-#: ``web.telegram.org`` (проверка по всем ключевым доменам Telegram,
-#: а не по одному URL).
+#: Контрольные URL Telegram для Шага 3. Узел считается живым, если ответил
+#: **хотя бы один** из ключевых URL — ``api.telegram.org`` **или** ``t.me``
+#: (см. :meth:`Calibrator._check_probe_urls`). ``web.telegram.org`` входит в
+#: список для полноты, но в решении не участвует: он часто отвечает медленно
+#: и не должен отбрасывать рабочий узел.
 TELEGRAM_PROBE_URLS: tuple[str, ...] = (
     "https://api.telegram.org",
     "https://web.telegram.org",
     "https://t.me",
 )
-#: Обязательный якорь Telegram: без него узел не считается живым.
+#: Ключевой якорь Telegram: один из двух URL, достаточных для живого узла
+#: (вместе с ``https://t.me`` — принцип «или», а не «и»).
 TELEGRAM_REQUIRED_URL = "https://api.telegram.org"
-#: Альтернативные URL Telegram: достаточно ответить хотя бы одному.
+#: Устаревшее имя альтернативных URL; логика проверки больше на них не
+#: опирается (достаточно ``api.telegram.org`` ИЛИ ``t.me``).
 TELEGRAM_ALT_URLS: tuple[str, ...] = ("https://t.me", "https://web.telegram.org")
 #: Служебные/технические домены, исключаемые из probe-URL не-YouTube
 #: профилей: без параметров видео они неинформативны, а wildcard-домены
@@ -836,7 +839,18 @@ class Calibrator:
             getattr(settings, "fallback_url", "") or ""
         ).strip()
         if user_url:
-            self._store.update(profile.id, active_engine=ENGINE_SINGBOX)
+            # Telegram обходится строго через sing-box: принудительно ставим
+            # движок туннеля, выключаем гибрид и чистим DPI-стратегию, а
+            # найденный URL записываем в профиль — build_config построит
+            # outbound из profile.fallback_url. Перезапуск движков выполняет
+            # _apply_and_check уже под новым состоянием профиля.
+            self._store.update(
+                profile.id,
+                active_engine=ENGINE_SINGBOX,
+                hybrid_mode=False,
+                strategy_args=[],
+                fallback_url=user_url,
+            )
             if self._apply_and_check(profile.id, timeout=STEP_TIMEOUT, via_proxy=True):
                 report(profile.id, "Шаг 3 успешен: туннель sing-box")
                 return CalibrationResult(
@@ -881,6 +895,24 @@ class Calibrator:
         # 2. Автопул: публичные серверы с GitHub (settings.fallback_url пуст).
         return self._step3_auto_pool(profile, report)
 
+    def _save_tunnel_node(self, profile: Profile, node_url: str) -> None:
+        """Сохраняет найденный узел Шага 3 в профиль и фиксирует движок.
+
+        Для Telegram-профилей дополнительно принудительно выставляет
+        ``hybrid_mode=False`` и пустую стратегию: Telegram обходится строго
+        туннелем, и остаточное гибридное/DPI-состояние увело бы трафик мимо
+        sing-box. Общий ``settings.fallback_url`` не трогаем — рабочий узел
+        живёт в профиле.
+        """
+        updates: dict = {
+            "active_engine": ENGINE_SINGBOX,
+            "fallback_url": node_url,
+        }
+        if is_telegram_profile(profile):
+            updates["hybrid_mode"] = False
+            updates["strategy_args"] = []
+        self._store.update(profile.id, **updates)
+
     def _step3_auto_pool(self, profile: Profile, report: StageReporter) -> CalibrationResult:
         """Шаг 3 без пользовательского сервера: автопул бесплатных узлов.
 
@@ -924,7 +956,7 @@ class Calibrator:
             if alive is not None:
                 # Есть живой — сразу подключаем самый быстрый.
                 report(profile.id, f"Шаг 3: найден живой узел из verified_nodes")
-                self._store.update(profile.id, active_engine=ENGINE_SINGBOX, fallback_url=alive)
+                self._save_tunnel_node(profile, alive)
                 try:
                     self._manager.start(self._store.all())
                 except EngineError as exc:
@@ -960,7 +992,7 @@ class Calibrator:
                 working_nodes.append(alive)
                 # Если нашли живой — сохраняем и подключаем.
                 save_verified_nodes(verified_path, working_nodes)
-                self._store.update(profile.id, active_engine=ENGINE_SINGBOX, fallback_url=working_nodes[0])
+                self._save_tunnel_node(profile, working_nodes[0])
                 try:
                     self._manager.start(self._store.all())
                 except EngineError as exc:
@@ -1128,9 +1160,10 @@ class Calibrator:
         """Один узел через лёгкий временный sing-box: ``True`` — живой.
 
         Проверка идёт по **набору** контрольных URL: для Telegram-профилей
-        узел считается успешным, если отвечает хотя бы ``api.telegram.org``
-        и один из ``t.me`` / ``web.telegram.org`` без таймаута (иначе —
-        достаточно одного URL).
+        узел считается живым, если ответил хотя бы один из ключевых URL —
+        ``api.telegram.org`` **или** ``t.me`` (``web.telegram.org`` в
+        решении не участвует: он медленный и не должен отбрасывать рабочий
+        узел). Для прочих профилей достаточно ответа единственного URL.
         """
         if isinstance(probe_urls, str):
             probe_urls = [probe_urls]
@@ -1200,10 +1233,12 @@ class Calibrator:
     def _check_probe_urls(self, probe_urls: list[str], proxy_url: str) -> bool:
         """Проверка набора контрольных URL через один прокси.
 
-        Для Telegram-профиля (несколько URL) узел считается успешным, если
-        отвечает хотя бы ``api.telegram.org`` **и** один из
-        ``t.me`` / ``web.telegram.org`` без таймаута. Для одиночного URL —
-        достаточно его ответа.
+        Для Telegram-профиля (несколько URL) узел считается живым, если
+        ответил **хотя бы один** из ключевых URL: ``api.telegram.org``
+        **или** ``t.me``. ``web.telegram.org`` намеренно не участвует в
+        решении — он часто отвечает медленно и не должен отбрасывать
+        заведомо рабочий узел. Для одиночного URL достаточно его ответа;
+        для прочих наборов (не Telegram) должны ответить все.
         """
         if len(probe_urls) == 1:
             return quick_check(
@@ -1212,25 +1247,19 @@ class Calibrator:
                 timeout=FALLBACK_CHECK_TIMEOUT,
                 min_bytes=0,
             )
-        required = [u for u in probe_urls if u == TELEGRAM_REQUIRED_URL]
-        alternatives = [u for u in probe_urls if u in TELEGRAM_ALT_URLS]
-        others = [u for u in probe_urls if u != TELEGRAM_REQUIRED_URL and u not in TELEGRAM_ALT_URLS]
-        if required and alternatives:
-            with ThreadPoolExecutor(max_workers=len(probe_urls)) as executor:
-                required_future = executor.submit(
-                    quick_check, required[0], proxy_url=proxy_url,
-                    timeout=FALLBACK_CHECK_TIMEOUT, min_bytes=0,
-                )
-                alt_futures = [
+        # Telegram: достаточно ответа хотя бы одного ключевого URL
+        # (api.telegram.org ИЛИ t.me) — см. докстринг.
+        core = [u for u in probe_urls if u in (TELEGRAM_REQUIRED_URL, "https://t.me")]
+        if core:
+            with ThreadPoolExecutor(max_workers=len(core)) as executor:
+                futures = [
                     executor.submit(
                         quick_check, url, proxy_url=proxy_url,
                         timeout=FALLBACK_CHECK_TIMEOUT, min_bytes=0,
                     )
-                    for url in alternatives
+                    for url in core
                 ]
-                if not required_future.result():
-                    return False
-                return any(f.result() for f in alt_futures)
+                return any(f.result() for f in futures)
         # Общий случай: все URL должны ответить.
         with ThreadPoolExecutor(max_workers=len(probe_urls)) as executor:
             futures = [

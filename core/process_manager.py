@@ -387,7 +387,15 @@ class ProcessManager:
         на «RTC Connecting». Если команды нет вовсе — возвращается ``[]``.
         """
         hostlists = self.write_hostlists(profiles)
-        telegram_active = any(is_telegram_profile(p) for p in profiles if p.enabled)
+        # Telegram-блок winws.exe (MTProto по --ipset) нужен только когда
+        # Telegram НЕ на sing-box: на sing-box трафик Telegram (домены и
+        # CIDR дата-центров) уходит в туннель через build_config, и поднимать
+        # ради него winws.exe/ciadpi.exe не нужно (см. задачу «Telegram строго
+        # sing-box»). Профиль на zapret/byedpi по-прежнему получает блок.
+        telegram_active = any(
+            is_telegram_profile(p) and p.active_engine != ENGINE_SINGBOX
+            for p in profiles if p.enabled
+        )
 
         # Гибридный режим: winws.exe только под голосовой UDP Discord,
         # когда сам Discord работает через byedpi/sing-box.
