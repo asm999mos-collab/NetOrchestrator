@@ -223,6 +223,14 @@ YOUTUBE_DOMAINS: tuple[str, ...] = (
 YOUTUBE_STRATEGY: tuple[str, ...] = ("-o1", "-s1", "-r1+s", "-r-5+se")
 
 
+ALECAFRAME_DOMAINS: tuple[str, ...] = (
+    "alecaframe.com", "cdn.alecaframe.com", "api.alecaframe.com",
+    "stats.alecaframe.com", "assets.alecaframe.com", "static.alecaframe.com",
+    "images.alecaframe.com", "media.alecaframe.com",
+    "warframe.market", "api.warframe.market",
+)
+
+
 def default_profiles() -> list[Profile]:
     """Предустановленные профили, создаваемые при первом запуске."""
     seeds = [
@@ -234,7 +242,12 @@ def default_profiles() -> list[Profile]:
             "telegra.ph", "cdn-telegram.org",
         ]),
         ("Discord", ["Discord.exe"], list(DISCORD_DOMAINS)),
-        ("AlecaFrame", ["Warframe.x64.exe", "AlecaFrame.exe"], ["alecaframe.com", "warframe.com"]),
+        ("AlecaFrame", ["Warframe.x64.exe", "AlecaFrame.exe"], [
+            "alecaframe.com", "cdn.alecaframe.com", "api.alecaframe.com",
+            "stats.alecaframe.com", "assets.alecaframe.com", "static.alecaframe.com",
+            "images.alecaframe.com", "media.alecaframe.com",
+            "warframe.market", "api.warframe.market",
+        ]),
         ("Little Genius", ["Soulframe.exe", "LittleGenius.exe"], ["soulframe.com"]),
     ]
     profiles = []
@@ -283,6 +296,7 @@ class ProfileStore:
                 self._profiles = default_profiles()
                 self._save_locked()
             self._sync_discord_defaults()
+            self._sync_alecaframe_defaults()
             return list(self._profiles)
 
     def _sync_discord_defaults(self) -> None:
@@ -321,6 +335,29 @@ class ProfileStore:
 
         if changed:
             log.info("Профиль Discord: синхронизированы дефолтные домены и стратегия")
+            self._save_locked()
+
+    def _sync_alecaframe_defaults(self) -> None:
+        """Мягкая синхронизация CDN-доменов для профиля AlecaFrame.
+
+        Если в загруженном configs/profiles.json у профиля id == "alecaframe"
+        не хватает CDN-доменов из ALECAFRAME_DOMAINS — дополняем их и сохраняем.
+        """
+        alecaframe_profile = next((p for p in self._profiles if p.id == "alecaframe"), None)
+        if alecaframe_profile is None:
+            return
+
+        changed = False
+        default_domains = set(ALECAFRAME_DOMAINS)
+        current_domains = set(alecaframe_profile.domains)
+
+        missing = default_domains - current_domains
+        if missing:
+            alecaframe_profile.domains = list(alecaframe_profile.domains) + list(missing)
+            changed = True
+
+        if changed:
+            log.info("Профиль AlecaFrame: синхронизированы CDN-домены")
             self._save_locked()
 
     def all(self) -> list[Profile]:

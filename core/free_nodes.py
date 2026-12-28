@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
+from typing import Callable
+
 import httpx
 
 from .settings import parse_fallback_url
@@ -68,8 +70,23 @@ MAX_POOL_SIZE = 300
 #: Квота узлов на каждый источник (защита от доминирования одного источника).
 PER_SOURCE_QUOTA = 60
 
+#: Квота узлов на каждый источник igareck (приоритетный пул).
+IGARECK_PER_SOURCE_QUOTA = 400
+
+#: Квота узлов на каждый источник (не-igareck).
+OTHER_PER_SOURCE_QUOTA = 150
+
+#: Максимальное число кандидатов до TCP-фильтра (суммарно).
+MAX_CANDIDATES = 1200
+
 #: Таймаут одной загрузки источника, секунд.
 FETCH_TIMEOUT = 6.0
+
+#: Таймаут TCP-проверки одного узла, секунд.
+TCP_FILTER_TIMEOUT = 1.2
+
+#: Количество воркеров для TCP-фильтра.
+TCP_FILTER_WORKERS = 50
 
 #: Схемы, которые считаем валидной ссылкой узла.
 _NODE_SCHEMES = ("vless://", "ss://", "socks5://", "socks://", "socks5h://", "vmess://")
@@ -283,18 +300,38 @@ def _write_cache(cache_path: Path, nodes: list[str]) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _tcp_filter(nodes: list[str], timeout: float = TCP_FILTER_TIMEOUT, workers: int = TCP_FILTER_WORKERS) -> list[tuple[str, float]]:
+    """Параллельный TCP-фильтр: возвращает список живых узлов с RTT."""
+    if not nodes:
+        return []
+    alive: list[tuple[str, float]] = []
+    with ThreadPoolExecutor(max_workers=min(workers, len(nodes))) as executor:
+        futures = [executor.submit(_ping, link, timeout) for link in nodes]
+        for future in as_completed(futures):
+            try:
+                result = future.result()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("TCP-фильтр: ошибка — %s", exc)
+                continue
+            if result is not None:
+                alive.append(result)
+    alive.sort(key=lambda item: item[1])
+    return alive
+
+
 def fetch_and_cache_nodes(
     cache_path: Path,
     force: bool = False,
     max_age_sec: int = 21600,
     sources: tuple[str, ...] | list[str] | None = None,
+    progress_cb: Callable[[str], None] | None = None,
 ) -> list[str]:
     """Возвращает список ссылок узлов, обновляя кэш при необходимости.
 
     * кэш существует, не старше ``max_age_sec`` и ``force=False`` — читаем его;
     * иначе скачиваем все источники (недоступный пропускаем с warning),
-      фильтруем валидные ссылки (до ``MAX_POOL_SIZE``) и сохраняем JSON
-      ``{"updated_at": ..., "nodes": [...]}``.
+      фильтруем валидные ссылки (до ``MAX_CANDIDATES``), прогоняем через
+      50-поточный TCP-фильтр и сохраняем до ``MAX_POOL_SIZE`` живых узлов.
 
     Исключений не бросает: при полной недоступности сети возвращает
     устаревший кэш (если он есть) или пустой список.
@@ -320,6 +357,9 @@ def fetch_and_cache_nodes(
                     log.warning("Источник свободных узлов недоступен (%s): %s", url, exc.__class__.__name__)
                     continue
                 source_count = 0
+                # Квота: igareck — 400, остальные — 150.
+                is_igareck = "igareck/vpn-configs-for-russia" in url
+                quota = IGARECK_PER_SOURCE_QUOTA if is_igareck else OTHER_PER_SOURCE_QUOTA
                 for link in extract_node_links(text):
                     if is_censored_region_node(link):
                         continue
@@ -327,15 +367,34 @@ def fetch_and_cache_nodes(
                         seen.add(link)
                         collected.append(link)
                         source_count += 1
-                        # Квота на источник: не более PER_SOURCE_QUOTA узлов из каждого.
-                        if source_count >= PER_SOURCE_QUOTA:
-                            log.debug("Источник %s достиг квоты %d узлов", url, PER_SOURCE_QUOTA)
+                        if source_count >= quota:
+                            log.debug("Источник %s достиг квоты %d узлов", url, quota)
                             break
+                if len(collected) >= MAX_CANDIDATES:
+                    log.debug("Достигнут лимит кандидатов %d", MAX_CANDIDATES)
+                    break
     except OSError as exc:
         log.warning("Не удалось скачать свободные узлы: %s", exc)
 
-    nodes = filter_valid_nodes(collected, limit=MAX_POOL_SIZE)
-    log.info("Свободные узлы: собрано %d валидных ссылок из %d источников", len(nodes), len(urls))
+    candidates = filter_valid_nodes(collected, limit=MAX_CANDIDATES)
+    log.info("Свободные узлы: собрано %d валидных кандидатов из %d источников", len(candidates), len(urls))
+
+    if progress_cb:
+        progress_cb(f"Шаг 3: сетевой отбор живых узлов ({len(candidates)} кандидатов)…")
+
+    # 50-поточный TCP-фильтр: мёртвые узлы отбрасываются сразу.
+    alive = _tcp_filter(candidates)
+    log.info("TCP-фильтр: %d живых узлов из %d кандидатов", len(alive), len(candidates))
+
+    # Сортировка: vmess:// и ss:// из igareck первыми, затем vless:// из igareck,
+    # затем остальные живые узлы.
+    igareck_vmess_ss = [link for link, _ in alive if link.startswith(("vmess://", "ss://")) and "igareck/vpn-configs-for-russia" in link]
+    igareck_vless = [link for link, _ in alive if link.startswith("vless://") and "igareck/vpn-configs-for-russia" in link]
+    others = [link for link, _ in alive if link not in igareck_vmess_ss and link not in igareck_vless]
+    nodes = (igareck_vmess_ss + igareck_vless + others)[:MAX_POOL_SIZE]
+
+    log.info("Свободные узлы: сохранено %d живых узлов (igareck vmess/ss: %d, vless: %d, остальные: %d)",
+             len(nodes), len(igareck_vmess_ss), len(igareck_vless), len(others))
     _write_cache(cache_path, nodes)
     return nodes
 
@@ -415,3 +474,53 @@ def pick_fastest_nodes(
         len(alive), len(nodes), len(socks), len(others),
     )
     return picked
+
+
+def prune_dead_nodes(cache_path: Path, dead_urls: list[str]) -> None:
+    """Удаляет не сработавшие узлы из ``free_nodes.json``."""
+    cache_path = Path(cache_path)
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        return
+    dead_set = set(dead_urls)
+    pruned = [node for node in nodes if node not in dead_set]
+    if len(pruned) != len(nodes):
+        data["nodes"] = pruned
+        data["updated_at"] = datetime.now(timezone.utc).isoformat()
+        _write_cache(cache_path, pruned)
+        log.info("prune_dead_nodes: удалено %d мёртвых узлов из %s", len(dead_urls), cache_path.name)
+
+
+def save_verified_nodes(cache_path: Path, nodes: list[str]) -> None:
+    """Сохраняет проверенные живые узлы в ``verified_nodes.json``."""
+    cache_path = Path(cache_path)
+    payload = {"updated_at": datetime.now(timezone.utc).isoformat(), "nodes": nodes}
+    tmp = cache_path.with_suffix(".json.tmp")
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(cache_path)
+    except OSError as exc:
+        log.warning("Не удалось сохранить verified_nodes %s: %s", cache_path.name, exc)
+        tmp.unlink(missing_ok=True)
+
+
+def load_verified_nodes(cache_path: Path) -> list[str]:
+    """Читает проверенные живые узлы из ``verified_nodes.json``."""
+    cache_path = Path(cache_path)
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        return []
+    return [str(item) for item in nodes if isinstance(item, str) and item.strip()]

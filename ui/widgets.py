@@ -606,6 +606,19 @@ class AppCard(QFrame):
         self._deep_calibrate_btn.setEnabled(not busy)
         self._toggle.setEnabled(not busy)
 
+    def set_calibrating(self, calibrating: bool, text: str = "Подготовка к калибровке…") -> None:
+        """Включает/выключает режим калибровки и показывает статус на карточке.
+
+        При вызове ``set_calibrating(True, text)`` статус-лейбл сразу становится
+        видимым и отображает переданный текст, даже до прихода первого сигнала
+        из фонового потока.
+        """
+        self.set_busy(calibrating)
+        if calibrating:
+            self.set_calibration_status(text)
+        else:
+            self.set_calibration_status("")
+
 
 class AddAppDialog(QDialog):
     """Модальное окно добавления профиля: название, .exe, домены.

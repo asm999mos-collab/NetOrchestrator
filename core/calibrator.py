@@ -39,7 +39,13 @@ from typing import Callable
 from urllib.parse import urlparse
 
 from .checker import check_via_proxy, quick_check
-from .free_nodes import fetch_and_cache_nodes, pick_fastest_nodes
+from .free_nodes import (
+    fetch_and_cache_nodes,
+    load_verified_nodes,
+    pick_fastest_nodes,
+    prune_dead_nodes,
+    save_verified_nodes,
+)
 from .process_manager import (
     CREATE_NO_WINDOW,
     EngineError,
@@ -85,7 +91,7 @@ ZAPRET_INIT_DELAY = 0.6
 BYEDPI_INIT_DELAY = 0.3
 
 #: Сколько лучших бесплатных узлов пробовать через sing-box на Шаге 3.
-FREE_NODE_CANDIDATES = 100
+FREE_NODE_CANDIDATES = 300
 #: Таймаут TCP-пинга одного бесплатного узла, секунд.
 FREE_NODE_PING_TIMEOUT = 1.2
 #: Таймаут HTTP-проверки одного узла через generate_204, секунд.
@@ -95,7 +101,7 @@ FREE_NODE_PING_TIMEOUT = 1.2
 FALLBACK_CHECK_TIMEOUT = 2.5
 #: Размер пачки параллельного батч-теста узлов Шага 3: по одному лёгкому
 #: временному sing-box на узел, все узлы пачки проверяются одновременно.
-FREE_NODE_BATCH_SIZE = 25
+FREE_NODE_BATCH_SIZE = 30
 #: Диапазон портов временных sing-box батч-теста Шага 3. Не пересекается
 #: с mixed-портом (10808) и диапазоном локальных портов ByeDPI (10810-10899).
 PROBE_PORT_START = 21810
@@ -359,6 +365,7 @@ class Calibrator:
         задача ждала в очереди, прогон сразу завершится отменённым.
         """
         report = on_stage or self._on_stage
+        report(profile_id, "Запускаю калибровку и проверку доменов…")
 
         with self._lock:
             profile = self._store.get(profile_id)
@@ -478,6 +485,7 @@ class Calibrator:
     # Глубокий режим — живые домены и стратегии по каждому (Этап 4Б-2)
     # ------------------------------------------------------------------
     def _deep_calibrate(self, profile: Profile, report: StageReporter) -> CalibrationResult:
+        report(profile.id, "Запускаю калибровку и проверку доменов…")
         report(profile.id, "Глубокая: отбор живых…")
         hosts = self._profile_hosts(profile)
         live = self._filter_live_hosts(profile.id, hosts, report)
@@ -785,27 +793,23 @@ class Calibrator:
     def _step3_auto_pool(self, profile: Profile, report: StageReporter) -> CalibrationResult:
         """Шаг 3 без пользовательского сервера: автопул бесплатных узлов.
 
-        Скачивает (или читает из кэша) публичные подписки GitHub, отбирает
-        топ-100 быстрых живых узлов и проверяет их **параллельными пачками**
-        (:meth:`_probe_nodes_parallel`): для каждого узла пачки поднимается
-        лёгкий временный sing-box, контрольный URL проверяется одновременно,
-        временные процессы завершаются сразу. Первый прошедший узел
-        сохраняется в ``profile.fallback_url``, профиль переводится на
-        sing-box и основные движки перезапускаются **один раз** — весь Шаг 3
-        занимает 10–12 секунд вместо минут последовательных перезапусков.
+        Сначала прогоняет сохранённые ``verified_nodes.json`` через
+        ``_probe_nodes_parallel``: умершие удаляются из обоих файлов, а если
+        есть живой — сразу подключается самый быстрый.
 
-        **Важно**: первые 60 кандидатов берутся **напрямую из приоритетных
-        узлов igareck без отсева по TCP-пингу** (чтобы живой VMess/VLESS с
-        пингом 120 мс не был выброшен из-за заглушек с пингом 20 мс!), а
-        остальные 40 добираются из быстрых по TCP-пингу узлов остальных
-        источников.
+        Если живых в ``verified_nodes.json`` нет — прогоняет **все пачки по 30
+        штук до конца ``free_nodes.json``** (обновляя статус на карточке),
+        нерабочие удаляются через ``prune_dead_nodes()``, а все рабочие
+        сохраняются в ``configs/verified_nodes.json`` и подключается самый
+        быстрый (``working_nodes[0]``).
         """
         if self.cancel.is_set():
             return self._cancelled(profile.id)
 
-        report(profile.id, "Шаг 3: автопул — загружаю публичные серверы…")
+        report(profile.id, "Шаг 3: скачиваю и проверяю списки серверов с GitHub…")
         cache_path = self._free_nodes_cache_path()
-        nodes = fetch_and_cache_nodes(cache_path)
+        verified_path = self._verified_nodes_path()
+        nodes = fetch_and_cache_nodes(cache_path, progress_cb=lambda text: report(profile.id, text))
         if self.cancel.is_set():
             return self._cancelled(profile.id)
 
@@ -818,64 +822,78 @@ class Calibrator:
             report(profile.id, message)
             return CalibrationResult(profile.id, False, ENGINE_SINGBOX, message)
 
-        # Разделяем узлы на приоритетные (igareck) и остальные.
-        igareck_nodes = [n for n in nodes if "igareck/vpn-configs-for-russia" in n]
-        other_nodes = [n for n in nodes if "igareck/vpn-configs-for-russia" not in n]
+        # 1. Сначала прогоняем сохранённые verified_nodes.json.
+        verified_nodes = load_verified_nodes(verified_path)
+        if verified_nodes:
+            report(profile.id, f"Шаг 3: проверяю {len(verified_nodes)} сохранённых узлов…")
+            alive = self._probe_nodes_parallel(profile, verified_nodes)
+            if self.cancel.is_set():
+                return self._cancelled(profile.id)
 
-        # Первые 60 кандидатов — напрямую из igareck без TCP-пинга.
-        priority_candidates = igareck_nodes[:60]
+            if alive is not None:
+                # Есть живой — сразу подключаем самый быстрый.
+                report(profile.id, f"Шаг 3: найден живой узел из verified_nodes")
+                self._store.update(profile.id, active_engine=ENGINE_SINGBOX, fallback_url=alive)
+                try:
+                    self._manager.start(self._store.all())
+                except EngineError as exc:
+                    self._store.update(profile.id, fallback_url="")
+                    message = f"Шаг 3: движок не запущен — {exc}"
+                    report(profile.id, message)
+                    return CalibrationResult(profile.id, False, ENGINE_SINGBOX, message)
 
-        # Остальные 40 — из быстрых по TCP-пингу узлов остальных источников.
-        remaining_slots = FREE_NODE_CANDIDATES - len(priority_candidates)
-        if remaining_slots > 0 and other_nodes:
-            report(profile.id, f"Шаг 3: автопул — {len(other_nodes)} узлов, отбираю быстрые…")
-            fast_others = pick_fastest_nodes(
-                other_nodes, limit=remaining_slots, timeout=FREE_NODE_PING_TIMEOUT
-            )
-        else:
-            fast_others = []
+                report(profile.id, "Шаг 3 успешен: авто-туннель sing-box")
+                return CalibrationResult(
+                    profile.id,
+                    True,
+                    ENGINE_SINGBOX,
+                    "Шаг 3 успешен: авто-туннель sing-box (публичный сервер)",
+                )
 
-        candidates = priority_candidates + fast_others
-        if not candidates:
-            message = (
-                "Шаг 3 невозможен: ни один публичный сервер не ответил на TCP-проверку. "
-                "Укажите свой VLESS/Shadowsocks/SOCKS5 URL в «Настройках»."
-            )
-            report(profile.id, message)
-            return CalibrationResult(profile.id, False, ENGINE_SINGBOX, message)
+            # Все умершие — удаляем из обоих файлов.
+            prune_dead_nodes(cache_path, verified_nodes)
+            save_verified_nodes(verified_path, [])
 
-        report(profile.id, f"Шаг 3: автопул — батч-тест {len(candidates)} узлов пачками…")
-        alive = self._probe_nodes_parallel(profile, candidates)
-        if self.cancel.is_set():
-            return self._cancelled(profile.id)
+        # 2. Прогоняем все пачки по 30 штук до конца free_nodes.json.
+        total = len(nodes)
+        working_nodes: list[str] = []
+        checked = 0
+        for start in range(0, total, FREE_NODE_BATCH_SIZE):
+            if self.cancel.is_set():
+                return self._cancelled(profile.id)
+            batch = nodes[start : start + FREE_NODE_BATCH_SIZE]
+            report(profile.id, f"Шаг 3: проверено {checked}/{total} (рабочих: {len(working_nodes)})…")
+            alive = self._probe_nodes_parallel(profile, batch)
+            checked += len(batch)
+            if alive is not None:
+                working_nodes.append(alive)
+                # Если нашли живой — сохраняем и подключаем.
+                save_verified_nodes(verified_path, working_nodes)
+                self._store.update(profile.id, active_engine=ENGINE_SINGBOX, fallback_url=working_nodes[0])
+                try:
+                    self._manager.start(self._store.all())
+                except EngineError as exc:
+                    self._store.update(profile.id, fallback_url="")
+                    message = f"Шаг 3: движок не запущен — {exc}"
+                    report(profile.id, message)
+                    return CalibrationResult(profile.id, False, ENGINE_SINGBOX, message)
 
-        if alive is None:
-            message = (
-                "Шаг 3 невозможен: ни один из быстрых публичных серверов не помог. "
-                "Укажите свой VLESS/Shadowsocks/SOCKS5 URL в «Настройках»."
-            )
-            report(profile.id, message)
-            return CalibrationResult(profile.id, False, ENGINE_SINGBOX, message)
+                report(profile.id, "Шаг 3 успешен: авто-туннель sing-box")
+                return CalibrationResult(
+                    profile.id,
+                    True,
+                    ENGINE_SINGBOX,
+                    "Шаг 3 успешен: авто-туннель sing-box (публичный сервер)",
+                )
 
-        self._store.update(profile.id, active_engine=ENGINE_SINGBOX, fallback_url=alive)
-        try:
-            # Единственный перезапуск основных движков за весь Шаг 3: узел
-            # уже проверен end-to-end через временный sing-box с тем же
-            # outbound, повторная HTTP-проверка не нужна.
-            self._manager.start(self._store.all())
-        except EngineError as exc:
-            self._store.update(profile.id, fallback_url="")
-            message = f"Шаг 3: движок не запущен — {exc}"
-            report(profile.id, message)
-            return CalibrationResult(profile.id, False, ENGINE_SINGBOX, message)
-
-        report(profile.id, "Шаг 3 успешен: авто-туннель sing-box")
-        return CalibrationResult(
-            profile.id,
-            True,
-            ENGINE_SINGBOX,
-            "Шаг 3 успешен: авто-туннель sing-box (публичный сервер)",
+        # Все пачки проверены, живых нет.
+        prune_dead_nodes(cache_path, nodes)
+        message = (
+            "Шаг 3 невозможен: ни один из быстрых публичных серверов не помог. "
+            "Укажите свой VLESS/Shadowsocks/SOCKS5 URL в «Настройках»."
         )
+        report(profile.id, message)
+        return CalibrationResult(profile.id, False, ENGINE_SINGBOX, message)
 
     # ------------------------------------------------------------------
     # Шаг 3 — параллельный батч-тест автопула
@@ -1103,6 +1121,15 @@ class Calibrator:
         if config_path is not None:
             return Path(config_path).parent / "free_nodes.json"
         return Path("configs") / "free_nodes.json"
+
+    def _verified_nodes_path(self) -> Path:
+        """Путь к кэшу configs/verified_nodes.json (frozen-совместимо)."""
+        if self._configs_dir is not None:
+            return self._configs_dir / "verified_nodes.json"
+        config_path = getattr(self._manager, "singbox_config_path", None)
+        if config_path is not None:
+            return Path(config_path).parent / "verified_nodes.json"
+        return Path("configs") / "verified_nodes.json"
 
     def _try_fallback_url(self, profile_id: str, node_url: str) -> bool:
         """Проверяет один бесплатный узел: сохраняет его в профиль,
