@@ -232,6 +232,20 @@ ALECAFRAME_DOMAINS: tuple[str, ...] = (
     "warframe.com", "content.warframe.com", "static.wikia.nocookie.net",
 )
 
+LITTLE_GENIUS_DOMAINS: tuple[str, ...] = (
+    "lg.avakot.org",
+    "avakot.org",
+    "soulmap.avakot.org",
+    "wiki.avakot.org",
+    "cdn.avakot.org",
+    "api.avakot.org",
+    "assets.avakot.org",
+    "soulframe.com",
+    "content.soulframe.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+)
+
 
 def default_profiles() -> list[Profile]:
     """Предустановленные профили, создаваемые при первом запуске."""
@@ -252,7 +266,7 @@ def default_profiles() -> list[Profile]:
             "overwolf.com", "cdn.overwolf.com", "content.overwolf.com",
             "warframe.com", "content.warframe.com", "static.wikia.nocookie.net",
         ]),
-        ("Little Genius", ["Soulframe.exe", "LittleGenius.exe"], ["soulframe.com"]),
+        ("Little Genius", ["Little Genius.exe", "LittleGenius.exe"], list(LITTLE_GENIUS_DOMAINS)),
     ]
     profiles = []
     for name, processes, domains in seeds:
@@ -301,6 +315,7 @@ class ProfileStore:
                 self._save_locked()
             self._sync_discord_defaults()
             self._sync_alecaframe_defaults()
+            self._sync_little_genius_defaults()
             return list(self._profiles)
 
     def _sync_discord_defaults(self) -> None:
@@ -362,6 +377,30 @@ class ProfileStore:
 
         if changed:
             log.info("Профиль AlecaFrame: синхронизированы CDN-домены")
+            self._save_locked()
+
+    def _sync_little_genius_defaults(self) -> None:
+        """Мягкая синхронизация доменов для профиля Little Genius.
+
+        Если в загруженном configs/profiles.json у профиля id == "little_genius"
+        пустой список доменов или не хватает доменов из LITTLE_GENIUS_DOMAINS —
+        дополняем их и сохраняем profiles.json.
+        """
+        little_genius_profile = next((p for p in self._profiles if p.id == "little_genius"), None)
+        if little_genius_profile is None:
+            return
+
+        changed = False
+        default_domains = set(LITTLE_GENIUS_DOMAINS)
+        current_domains = set(little_genius_profile.domains)
+
+        missing = default_domains - current_domains
+        if missing:
+            little_genius_profile.domains = list(little_genius_profile.domains) + list(missing)
+            changed = True
+
+        if changed:
+            log.info("Профиль Little Genius: синхронизированы домены avakot/soulmap/wiki")
             self._save_locked()
 
     def all(self) -> list[Profile]:
