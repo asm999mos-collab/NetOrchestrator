@@ -64,29 +64,29 @@ FREE_NODE_SOURCES: tuple[str, ...] = (
     "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt",
 )
 
-#: Максимальный размер пула, сохраняемого в кэш (защита от гигантских подписок).
-MAX_POOL_SIZE = 300
+#: Максимальный размер пула, сохраняемого в кэш. None = безлимитно.
+MAX_POOL_SIZE: int | None = None
 
-#: Квота узлов на каждый источник (защита от доминирования одного источника).
-PER_SOURCE_QUOTA = 60
+#: Квота узлов на каждый источник. None = безлимитно.
+PER_SOURCE_QUOTA: int | None = None
 
-#: Квота узлов на каждый источник igareck (приоритетный пул).
-IGARECK_PER_SOURCE_QUOTA = 400
+#: Квота узлов на каждый источник igareck (приоритетный пул). None = безлимитно.
+IGARECK_PER_SOURCE_QUOTA: int | None = None
 
-#: Квота узлов на каждый источник (не-igareck).
-OTHER_PER_SOURCE_QUOTA = 150
+#: Квота узлов на каждый источник (не-igareck). None = безлимитно.
+OTHER_PER_SOURCE_QUOTA: int | None = None
 
-#: Максимальное число кандидатов до TCP-фильтра (суммарно).
-MAX_CANDIDATES = 1200
+#: Максимальное число кандидатов до TCP-фильтра (суммарно). None = безлимитно.
+MAX_CANDIDATES: int | None = None
 
 #: Таймаут одной загрузки источника, секунд.
 FETCH_TIMEOUT = 6.0
 
 #: Таймаут TCP-проверки одного узла, секунд.
-TCP_FILTER_TIMEOUT = 1.2
+TCP_FILTER_TIMEOUT = 1.5
 
 #: Количество воркеров для TCP-фильтра.
-TCP_FILTER_WORKERS = 50
+TCP_FILTER_WORKERS = 80
 
 #: Схемы, которые считаем валидной ссылкой узла.
 _NODE_SCHEMES = ("vless://", "ss://", "socks5://", "socks://", "socks5h://", "vmess://")
@@ -231,8 +231,11 @@ def extract_node_links(text: str) -> list[str]:
     return links
 
 
-def filter_valid_nodes(links: list[str], limit: int = MAX_POOL_SIZE) -> list[str]:
-    """Оставляет только ссылки, которые ``parse_fallback_url`` парсит без ошибки."""
+def filter_valid_nodes(links: list[str], limit: int | None = MAX_POOL_SIZE) -> list[str]:
+    """Оставляет только ссылки, которые ``parse_fallback_url`` парсит без ошибки.
+
+    ``limit=None`` — безлимитно (все валидные ссылки).
+    """
     result: list[str] = []
     seen: set[str] = set()
     for link in links:
@@ -246,7 +249,7 @@ def filter_valid_nodes(links: list[str], limit: int = MAX_POOL_SIZE) -> list[str
             continue
         seen.add(link)
         result.append(link)
-        if len(result) >= limit:
+        if limit is not None and len(result) >= limit:
             break
     return result
 
@@ -356,21 +359,13 @@ def fetch_and_cache_nodes(
                 except (httpx.HTTPError, OSError) as exc:
                     log.warning("Источник свободных узлов недоступен (%s): %s", url, exc.__class__.__name__)
                     continue
-                source_count = 0
-                # Квота: igareck — 400, остальные — 150.
-                is_igareck = "igareck/vpn-configs-for-russia" in url
-                quota = IGARECK_PER_SOURCE_QUOTA if is_igareck else OTHER_PER_SOURCE_QUOTA
                 for link in extract_node_links(text):
                     if is_censored_region_node(link):
                         continue
                     if link not in seen:
                         seen.add(link)
                         collected.append(link)
-                        source_count += 1
-                        if source_count >= quota:
-                            log.debug("Источник %s достиг квоты %d узлов", url, quota)
-                            break
-                if len(collected) >= MAX_CANDIDATES:
+                if MAX_CANDIDATES is not None and len(collected) >= MAX_CANDIDATES:
                     log.debug("Достигнут лимит кандидатов %d", MAX_CANDIDATES)
                     break
     except OSError as exc:
@@ -382,7 +377,7 @@ def fetch_and_cache_nodes(
     if progress_cb:
         progress_cb(f"Шаг 3: сетевой отбор живых узлов ({len(candidates)} кандидатов)…")
 
-    # 50-поточный TCP-фильтр: мёртвые узлы отбрасываются сразу.
+    # 80-поточный TCP-фильтр: мёртвые узлы отбрасываются сразу.
     alive = _tcp_filter(candidates)
     log.info("TCP-фильтр: %d живых узлов из %d кандидатов", len(alive), len(candidates))
 
@@ -391,7 +386,9 @@ def fetch_and_cache_nodes(
     igareck_vmess_ss = [link for link, _ in alive if link.startswith(("vmess://", "ss://")) and "igareck/vpn-configs-for-russia" in link]
     igareck_vless = [link for link, _ in alive if link.startswith("vless://") and "igareck/vpn-configs-for-russia" in link]
     others = [link for link, _ in alive if link not in igareck_vmess_ss and link not in igareck_vless]
-    nodes = (igareck_vmess_ss + igareck_vless + others)[:MAX_POOL_SIZE]
+    nodes = igareck_vmess_ss + igareck_vless + others
+    if MAX_POOL_SIZE is not None:
+        nodes = nodes[:MAX_POOL_SIZE]
 
     log.info("Свободные узлы: сохранено %d живых узлов (igareck vmess/ss: %d, vless: %d, остальные: %d)",
              len(nodes), len(igareck_vmess_ss), len(igareck_vless), len(others))

@@ -228,6 +228,8 @@ ALECAFRAME_DOMAINS: tuple[str, ...] = (
     "stats.alecaframe.com", "assets.alecaframe.com", "static.alecaframe.com",
     "images.alecaframe.com", "media.alecaframe.com",
     "warframe.market", "api.warframe.market",
+    "overwolf.com", "cdn.overwolf.com", "content.overwolf.com",
+    "warframe.com", "content.warframe.com", "static.wikia.nocookie.net",
 )
 
 
@@ -247,6 +249,8 @@ def default_profiles() -> list[Profile]:
             "stats.alecaframe.com", "assets.alecaframe.com", "static.alecaframe.com",
             "images.alecaframe.com", "media.alecaframe.com",
             "warframe.market", "api.warframe.market",
+            "overwolf.com", "cdn.overwolf.com", "content.overwolf.com",
+            "warframe.com", "content.warframe.com", "static.wikia.nocookie.net",
         ]),
         ("Little Genius", ["Soulframe.exe", "LittleGenius.exe"], ["soulframe.com"]),
     ]
