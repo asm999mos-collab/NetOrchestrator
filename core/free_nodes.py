@@ -38,6 +38,11 @@ log = logging.getLogger("netorchestrator.free_nodes")
 #: SOCKS5-списки (TheSpeedX/monosans/hookzof) отдают голые ``ip:port``
 #: строки — они преобразуются в ``socks5://ip:port`` при парсинге.
 FREE_NODE_SOURCES: tuple[str, ...] = (
+    # Приоритетный пул igareck/vpn-configs-from-russia: проверенные узлы
+    # с рабочими из РФ нодами (BLACK VLESS + белые CIDR/SNI-списки РФ).
+    "https://raw.githubusercontent.com/igareck/vpn-configs-from-russia/refs/heads/main/BLACK_VLESS_RUS.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-from-russia/refs/heads/main/WHITE-CIDR-RU-all.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-from-russia/refs/heads/main/WHITE-SNI-RU-all.txt",
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt",
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub2.txt",
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub3.txt",

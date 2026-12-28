@@ -197,14 +197,17 @@ DISCORD_DOMAINS: tuple[str, ...] = (
     "discordstatus.com", "dis.gd", "discordactivities.com", "discordsays.com",
 )
 
-#: Стратегия по умолчанию для Discord: ``ciadpi.exe --oob 1``.
-#:
-#: Почему не zapret: десктопный Electron-клиент ``Discord.exe`` ходит на
-#: ``gateway.discord.gg`` по WebSocket, а ``winws.exe`` режет этот трафик
-#: по HTTP-эвристике на WebSocket-шлюзе — клиент застревал на «Ожидание
-#: подключения». ``ByeDPI --oob 1`` (out-of-band десинхронизация) вместе с
-#: маршрутом ``sing-box -> socks5 на ciadpi.exe`` проходит стабильно.
-DISCORD_STRATEGY: tuple[str, ...] = ("--oob", "1", "--split", "1", "--disorder", "1")
+#: Боевая стратегия zapret для Discord по умолчанию: ``fake,fakedsplit``
+#: с badseq-футлингом и google-клиентхелло — проверенная комбинация из
+#: сборок zapret-discord-youtube, стабильно проходящая DPI на
+#: ``gateway.discord.gg`` (WebSocket) без залипания «Ожидание подключения».
+DISCORD_STRATEGY: tuple[str, ...] = (
+    "--dpi-desync=fake,fakedsplit",
+    "--dpi-desync-split-pos=1",
+    "--dpi-desync-fooling=badseq",
+    "--dpi-desync-fake-tls=tls_clienthello_www_google_com.bin",
+    "--dpi-desync-repeats=6",
+)
 
 #: Домены YouTube: основной сайт, короткие ссылки, видео-CDN (googlevideo),
 #: картинки (ytimg/ggpht/googleusercontent), Google-сервисы (auth, Play,
@@ -239,12 +242,11 @@ def default_profiles() -> list[Profile]:
         profile = Profile(name=name, processes=processes, domains=domains)
         profile.check_url = default_check_url(name)
         if name == "Discord":
-            # Electron-клиент Discord.exe стабильно проходит через ByeDPI,
-            # а не через драйверный zapret (см. DISCORD_STRATEGY).
-            profile.active_engine = ENGINE_BYEDPI
+            # Боевая zapret-стратегия fake,fakedsplit (см. DISCORD_STRATEGY)
+            # проходит DPI на gateway.discord.gg стабильно.
+            profile.active_engine = ENGINE_ZAPRET
             profile.strategy_args = list(DISCORD_STRATEGY)
-            # Гибридный режим: TCP/HTTPS через ByeDPI + UDP/QUIC через Zapret.
-            profile.hybrid_mode = True
+            profile.hybrid_mode = False
         elif name.startswith("YouTube"):
             # Проверенная стратегия YouTube: ByeDPI с компактной комбинацией
             # -o1 -s1 -r1+s -r-5+se (см. BYEDPI_PRESETS[0]).
@@ -287,9 +289,10 @@ class ProfileStore:
         """Мягкая синхронизация дефолтных доменов и стратегии для встроенного профиля Discord.
 
         Если в загруженном configs/profiles.json у профиля id == "discord" меньше доменов,
-        чем в DEFAULT_PROFILES, дополняем его недостающими из DISCORD_DOMAINS. Если
-        strategy_args == ["--oob", "1"] — обновляем на ["--oob", "1", "--split", "1", "--disorder", "1"].
-        Сохраняем файл, если были изменения.
+        чем в DISCORD_DOMAINS, дополняем его недостающими. Если у профиля стоит старая
+        byedpi-стратегия (["--oob", "1"] или ["--oob", "1", "--split", "1", "--disorder", "1"]),
+        переводим его на zapret с боевой DISCORD_STRATEGY (active_engine="zapret",
+        hybrid_mode=False). Сохраняем файл, если были изменения.
         """
         discord_profile = next((p for p in self._profiles if p.id == "discord"), None)
         if discord_profile is None:
@@ -305,9 +308,15 @@ class ProfileStore:
             discord_profile.domains = list(discord_profile.domains) + list(missing)
             changed = True
 
-        # Обновляем стратегию, если она старая.
-        if discord_profile.strategy_args == ["--oob", "1"]:
-            discord_profile.strategy_args = ["--oob", "1", "--split", "1", "--disorder", "1"]
+        # Миграция со старой byedpi-стратегии на zapret fake,fakedsplit.
+        old_strategies = (
+            ["--oob", "1"],
+            ["--oob", "1", "--split", "1", "--disorder", "1"],
+        )
+        if discord_profile.strategy_args in old_strategies:
+            discord_profile.active_engine = ENGINE_ZAPRET
+            discord_profile.strategy_args = list(DISCORD_STRATEGY)
+            discord_profile.hybrid_mode = False
             changed = True
 
         if changed:
