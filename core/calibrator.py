@@ -114,6 +114,24 @@ PROBE_PORT_END = 21879
 PROBE_START_TIMEOUT = 3.0
 
 
+def _requires_tunnel_only(profile: Profile) -> bool:
+    """Профилю нужен только туннель (Шаг 3) — DPI-шаги бессмысленны.
+
+    Telegram режется DPI на уровне MTProxy/дата-центров: ни zapret, ни
+    ByeDPI не дают стабильного результата, поэтому Шаги 1–2 пропускаются,
+    а профиль сразу уходит на sing-box (Шаг 3). Признаки: ``profile.id ==
+    "telegram"`` либо ipset ``telegram_dc`` в профиле (поле может
+    отсутствовать у старых версий profiles.json).
+    """
+    if getattr(profile, "id", "") == "telegram":
+        return True
+    ipsets = getattr(profile, "ipsets", None) or ()
+    try:
+        return "telegram_dc" in ipsets
+    except TypeError:
+        return False
+
+
 def _port_listening(port: int, timeout: float = 0.15) -> bool:
     """На ``127.0.0.1:<port>`` кто-то слушает (быстрый TCP-connect).
 
@@ -395,6 +413,10 @@ class Calibrator:
         if deep:
             return finish(self._deep_calibrate(profile, report))
 
+        # Telegram: DPI-методы (Шаги 1–2) бессмысленны — сразу туннель.
+        if _requires_tunnel_only(profile):
+            return finish(self._step3_tunnel_only(profile, report))
+
         # Гибридный режим: профиль помечен hybrid_mode=True — сначала
         # проверяем комбинацию ByeDPI (TCP/HTTPS) + Zapret (UDP/QUIC).
         # При неудаче прогон продолжается стандартными шагами
@@ -489,6 +511,11 @@ class Calibrator:
     # Глубокий режим — живые домены и стратегии по каждому (Этап 4Б-2)
     # ------------------------------------------------------------------
     def _deep_calibrate(self, profile: Profile, report: StageReporter) -> CalibrationResult:
+        # Telegram: глубокий перебор zapret/ByeDPI-пресетов тоже пропускается —
+        # сразу Шаги 3 (туннель), без бесполезной проверки DPI-методов.
+        if _requires_tunnel_only(profile):
+            return self._step3_tunnel_only(profile, report)
+
         report(profile.id, "Запускаю калибровку и проверку доменов…")
         report(profile.id, "Глубокая: отбор живых…")
         hosts = self._profile_hosts(profile)
@@ -765,6 +792,47 @@ class Calibrator:
                 )
 
         return CalibrationResult(profile.id, False, ENGINE_BYEDPI, "Пресеты DPI не помогли")
+
+    # ------------------------------------------------------------------
+    # Telegram: только туннель (Шаг 3) — Шаги 1–2 пропускаются
+    # ------------------------------------------------------------------
+    def _step3_tunnel_only(self, profile: Profile, report: StageReporter) -> CalibrationResult:
+        """Прямой переход к Шагу 3 для Telegram-профилей.
+
+        Шаги 1 (Zapret) и 2 (ByeDPI) для Telegram бесполезны — DPI режет
+        MTProto на уровне дата-центров, поэтому сразу подбирается туннель:
+
+        1. пользовательский ``fallback_url`` (профиль или «Настройки»);
+        2. сохранённые ``verified_nodes.json``;
+        3. автопул публичных серверов (:meth:`_step3_auto_pool`).
+        """
+        if self.cancel.is_set():
+            return self._cancelled(profile.id)
+
+        report(profile.id, "Telegram: DPI-методы пропущены, подбираю туннель (Шаг 3)…")
+
+        # 1. Пользовательский сервер — проверяем первым (профиль или настройки).
+        settings = self._manager.settings
+        user_url = (profile.fallback_url or "").strip() or (
+            getattr(settings, "fallback_url", "") or ""
+        ).strip()
+        if user_url:
+            self._store.update(profile.id, active_engine=ENGINE_SINGBOX)
+            if self._apply_and_check(profile.id, timeout=STEP_TIMEOUT, via_proxy=True):
+                report(profile.id, "Шаг 3 успешен: туннель sing-box")
+                return CalibrationResult(
+                    profile.id,
+                    True,
+                    ENGINE_SINGBOX,
+                    "Telegram: профиль переведён на sing-box (DoH/резервный outbound)",
+                )
+            if self.cancel.is_set():
+                return self._cancelled(profile.id)
+            # Пользовательский сервер не помог — падаем в автопул.
+            report(profile.id, "Telegram: пользовательский сервер не ответил — пробую автопул…")
+
+        # 2–3. verified_nodes.json, затем автопул публичных узлов.
+        return self._step3_auto_pool(profile, report)
 
     # ------------------------------------------------------------------
     # Шаг 3 — туннель через sing-box

@@ -1,19 +1,40 @@
-"""QSS-тема в стиле GearUP Booster: тёмный фон, циановый акцент."""
+"""QSS-тема **Magnitude Dark**: глубокий графит, индиго-акцент, чистые карточки.
+
+Палитра:
+* фон окна — глубокий графит ``#0B0D11``, шапка/панели — ``#0F1218``;
+* карточки — ``#13161F`` с тонкой рамкой ``#202634`` и скруглением 12px;
+  активная карточка получает акцентную рамку (индиго ``#3B82F6`` /
+  изумруд ``#10B981``) и лёгкое свечение верхней границы;
+* кнопки — скругление 8px, спокойный тёмный фон ``#1A1F2B`` с рамкой
+  ``#2A3244`` и плавным hover ``#242B3B``; главные акцентные кнопки
+  («Включить всё», «Калибровка», «Сохранить») — чистый индиго ``#2563EB``
+  (hover ``#3B82F6``) с белым жирным текстом, без кислотных градиентов.
+"""
 
 from __future__ import annotations
 
-BG = "#121417"
-SURFACE = "#1E2229"
-SURFACE_ALT = "#252A33"
-BORDER = "#2E3440"
+#: Основной фон окна — глубокий графит.
+BG = "#0B0D11"
+#: Шапка и панели.
+SURFACE = "#0F1218"
+#: Карточки.
+SURFACE_ALT = "#13161F"
+#: Поля ввода и вторичные элементы.
+FIELD = "#1A1F2B"
+#: Рамки.
+BORDER = "#202634"
+BORDER_SOFT = "#2A3244"
 TEXT = "#E6E9EF"
 TEXT_DIM = "#8A93A3"
-ACCENT = "#00E5FF"
-ACCENT_DIM = "#0B7C8A"
-DANGER = "#FF5C6C"
-OK = "#3DDC84"
+#: Акценты Magnitude Dark.
+ACCENT = "#2563EB"
+ACCENT_HOVER = "#3B82F6"
+ACCENT_DIM = "#1E3A8A"
+SUCCESS = "#10B981"
+DANGER = "#F87171"
+OK = "#10B981"
 
-QSS = f"""
+APP_STYLESHEET = f"""
 * {{
     font-family: "Segoe UI", "Inter", sans-serif;
     font-size: 13px;
@@ -61,8 +82,8 @@ QLabel#EngineStatus[running="true"] {{
 }}
 
 QFrame#ProxyChip {{
-    background: {SURFACE_ALT};
-    border: 1px solid {BORDER};
+    background: {FIELD};
+    border: 1px solid {BORDER_SOFT};
     border-radius: 8px;
 }}
 
@@ -73,19 +94,27 @@ QLabel#ProxyChipLabel {{
 
 QLabel#ProxyChipValue {{
     font-family: "Consolas", "Cascadia Mono", monospace;
-    color: {ACCENT};
+    color: {ACCENT_HOVER};
     font-size: 13px;
 }}
 
-/* ---------- Карточки ---------- */
+/* ---------- Карточки (Magnitude Dark) ---------- */
 QFrame#AppCard {{
-    background: {SURFACE};
+    background: {SURFACE_ALT};
     border: 1px solid {BORDER};
     border-radius: 12px;
 }}
 
+/* Активная карточка: аккуратная акцентная рамка + лёгкое свечение верхней
+   границы (имитируется тонкой изумрудной линией по верхнему краю). */
 QFrame#AppCard[cardEnabled="true"] {{
-    border: 1px solid {ACCENT_DIM};
+    border: 1px solid {ACCENT_HOVER};
+    border-top: 2px solid {SUCCESS};
+}}
+
+QFrame#AppCard[cardEnabled="true"]:hover {{
+    border: 1px solid {ACCENT_HOVER};
+    border-top: 2px solid {SUCCESS};
 }}
 
 QLabel#CardTitle {{
@@ -101,57 +130,73 @@ QLabel#CardMeta {{
 QLabel#CardBadge {{
     color: {TEXT_DIM};
     font-size: 11px;
-    background: {SURFACE_ALT};
+    background: {FIELD};
+    border: 1px solid {BORDER_SOFT};
     border-radius: 6px;
     padding: 2px 8px;
 }}
 
 QLabel#CardBadge[on="true"] {{
-    color: {ACCENT};
+    color: {SUCCESS};
+    border: 1px solid {SUCCESS};
 }}
 
 /* ---------- Кнопки ---------- */
 QPushButton {{
-    background: {SURFACE_ALT};
-    border: 1px solid {BORDER};
+    background: {FIELD};
+    border: 1px solid {BORDER_SOFT};
     border-radius: 8px;
     padding: 7px 14px;
 }}
 
 QPushButton:hover {{
-    border: 1px solid {ACCENT_DIM};
-    background: #2B313B;
+    background: #242B3B;
+    border: 1px solid {BORDER_SOFT};
 }}
 
 QPushButton:pressed {{
-    background: #20252D;
+    background: #171C26;
 }}
 
 QPushButton:disabled {{
     color: {TEXT_DIM};
-    background: #1A1E24;
+    background: #12151C;
+    border: 1px solid {BORDER};
 }}
 
+/* Главные акцентные кнопки: «Включить всё», «Калибровка», «Сохранить». */
 QPushButton#Primary {{
     background: {ACCENT};
-    color: #06222A;
-    border: none;
-    font-weight: 600;
+    color: #FFFFFF;
+    border: 1px solid {ACCENT};
+    font-weight: 700;
 }}
 
 QPushButton#Primary:hover {{
-    background: #4DEBFF;
+    background: {ACCENT_HOVER};
+    border: 1px solid {ACCENT_HOVER};
+}}
+
+QPushButton#Primary:pressed {{
+    background: #1D4ED8;
+}}
+
+QPushButton#Primary:disabled {{
+    background: #1B2436;
+    color: {TEXT_DIM};
+    border: 1px solid {BORDER};
 }}
 
 QPushButton#Ghost {{
-    background: transparent;
-    border: 1px solid {BORDER};
+    background: {FIELD};
+    border: 1px solid {BORDER_SOFT};
     color: {TEXT_DIM};
 }}
 
 QPushButton#Ghost:hover {{
-    color: {ACCENT};
-    border: 1px solid {ACCENT_DIM};
+    background: #242B3B;
+    color: {TEXT};
+    border: 1px solid {BORDER_SOFT};
 }}
 
 QPushButton#Danger {{
@@ -162,29 +207,30 @@ QPushButton#Danger {{
 
 QPushButton#Danger:hover {{
     background: #2A1A1E;
+    border: 1px solid {DANGER};
 }}
 
 /* Вторичное действие на карточке («Настроить»): заметно, но не спорит
    с основной кнопкой «Добавить приложение» и опасным «Удалить». */
 QPushButton#SecondaryButton {{
-    background: {SURFACE_ALT};
+    background: {FIELD};
     border: 1px solid {ACCENT_DIM};
-    color: {ACCENT};
+    color: {ACCENT_HOVER};
 }}
 
 QPushButton#SecondaryButton:hover {{
-    background: #2B313B;
-    border: 1px solid {ACCENT};
+    background: #242B3B;
+    border: 1px solid {ACCENT_HOVER};
 }}
 
 QPushButton#SecondaryButton:pressed {{
-    background: #20252D;
+    background: #171C26;
 }}
 
 QPushButton#SecondaryButton:disabled {{
     color: {TEXT_DIM};
     border: 1px solid {BORDER};
-    background: #1A1E24;
+    background: #12151C;
 }}
 
 /* ---------- Тумблер ---------- */
@@ -192,26 +238,26 @@ QCheckBox#Toggle::indicator {{
     width: 44px;
     height: 24px;
     border-radius: 12px;
-    background: {SURFACE_ALT};
-    border: 1px solid {BORDER};
+    background: {FIELD};
+    border: 1px solid {BORDER_SOFT};
 }}
 
 QCheckBox#Toggle::indicator:checked {{
-    background: {ACCENT_DIM};
-    border: 1px solid {ACCENT};
+    background: {ACCENT};
+    border: 1px solid {ACCENT_HOVER};
 }}
 
 /* ---------- Поля ввода ---------- */
 QLineEdit, QPlainTextEdit, QTextEdit {{
-    background: {SURFACE_ALT};
-    border: 1px solid {BORDER};
+    background: {FIELD};
+    border: 1px solid {BORDER_SOFT};
     border-radius: 8px;
     padding: 7px 10px;
-    selection-background-color: {ACCENT_DIM};
+    selection-background-color: {ACCENT};
 }}
 
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {{
-    border: 1px solid {ACCENT};
+    border: 1px solid {ACCENT_HOVER};
 }}
 
 QLabel#FieldLabel {{
@@ -221,8 +267,8 @@ QLabel#FieldLabel {{
 
 /* ---------- Выпадающие списки ---------- */
 QComboBox {{
-    background: {SURFACE_ALT};
-    border: 1px solid {BORDER};
+    background: {FIELD};
+    border: 1px solid {BORDER_SOFT};
     border-radius: 8px;
     padding: 6px 10px;
 }}
@@ -232,12 +278,12 @@ QComboBox:hover {{
 }}
 
 QComboBox:focus, QComboBox:on {{
-    border: 1px solid {ACCENT};
+    border: 1px solid {ACCENT_HOVER};
 }}
 
 QComboBox:disabled {{
     color: {TEXT_DIM};
-    background: #1A1E24;
+    background: #12151C;
 }}
 
 QComboBox::drop-down {{
@@ -259,10 +305,10 @@ QComboBox::down-arrow {{
 
 QComboBox QAbstractItemView {{
     background: {SURFACE};
-    border: 1px solid {BORDER};
+    border: 1px solid {BORDER_SOFT};
     border-radius: 8px;
-    selection-background-color: {ACCENT_DIM};
-    selection-color: {TEXT};
+    selection-background-color: {ACCENT};
+    selection-color: #FFFFFF;
     outline: none;
 }}
 
@@ -283,7 +329,7 @@ QScrollBar:vertical {{
 }}
 
 QScrollBar::handle:vertical {{
-    background: #333A45;
+    background: #2A3244;
     border-radius: 5px;
     min-height: 32px;
 }}
@@ -316,7 +362,10 @@ QStatusBar QLabel {{
 QToolTip {{
     background: {SURFACE_ALT};
     color: {TEXT};
-    border: 1px solid {BORDER};
+    border: 1px solid {BORDER_SOFT};
     padding: 5px 8px;
 }}
 """
+
+#: Обратная совместимость: старый публичный алиас темы.
+QSS = APP_STYLESHEET

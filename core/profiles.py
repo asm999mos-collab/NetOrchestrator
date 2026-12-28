@@ -223,15 +223,22 @@ YOUTUBE_DOMAINS: tuple[str, ...] = (
 YOUTUBE_STRATEGY: tuple[str, ...] = ("-o1", "-s1", "-r1+s", "-r-5+se")
 
 
+#: Домены AlecaFrame: сайт и API (включая новое зерло ``api.alecaframe.io``),
+#: CDN Warframe/Overwolf и CloudFront — статика клиента раздаётся именно
+#: через ``*.cloudfront.net``, без неё оверлей не грузит данные.
 ALECAFRAME_DOMAINS: tuple[str, ...] = (
     "alecaframe.com", "cdn.alecaframe.com", "api.alecaframe.com",
+    "api.alecaframe.io",
     "stats.alecaframe.com", "assets.alecaframe.com", "static.alecaframe.com",
     "images.alecaframe.com", "media.alecaframe.com",
     "warframe.market", "api.warframe.market",
     "overwolf.com", "cdn.overwolf.com", "content.overwolf.com",
     "warframe.com", "content.warframe.com", "static.wikia.nocookie.net",
+    "cloudfront.net",
 )
 
+#: Домены Little Genius: карта/вики avakot.org, Soulframe и CloudFront
+#: (обновления и статика раздаются через ``*.cloudfront.net``).
 LITTLE_GENIUS_DOMAINS: tuple[str, ...] = (
     "lg.avakot.org",
     "avakot.org",
@@ -244,6 +251,7 @@ LITTLE_GENIUS_DOMAINS: tuple[str, ...] = (
     "content.soulframe.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
+    "cloudfront.net",
 )
 
 
@@ -258,14 +266,7 @@ def default_profiles() -> list[Profile]:
             "telegra.ph", "cdn-telegram.org",
         ]),
         ("Discord", ["Discord.exe"], list(DISCORD_DOMAINS)),
-        ("AlecaFrame", ["Warframe.x64.exe", "AlecaFrame.exe"], [
-            "alecaframe.com", "cdn.alecaframe.com", "api.alecaframe.com",
-            "stats.alecaframe.com", "assets.alecaframe.com", "static.alecaframe.com",
-            "images.alecaframe.com", "media.alecaframe.com",
-            "warframe.market", "api.warframe.market",
-            "overwolf.com", "cdn.overwolf.com", "content.overwolf.com",
-            "warframe.com", "content.warframe.com", "static.wikia.nocookie.net",
-        ]),
+        ("AlecaFrame", ["Warframe.x64.exe", "AlecaFrame.exe"], list(ALECAFRAME_DOMAINS)),
         ("Little Genius", ["Little Genius.exe", "LittleGenius.exe"], list(LITTLE_GENIUS_DOMAINS)),
     ]
     profiles = []
@@ -278,6 +279,13 @@ def default_profiles() -> list[Profile]:
             profile.active_engine = ENGINE_ZAPRET
             profile.strategy_args = list(DISCORD_STRATEGY)
             profile.hybrid_mode = False
+        elif name in ("AlecaFrame", "Little Genius"):
+            # Боевой Zapret для игровых лаунчеров: та же проверенная
+            # стратегия fake,fakedsplit, что и для Discord — она стабильно
+            # проходит DPI на TLS-рукопожатиях API и CloudFront-раздаче.
+            profile.active_engine = ENGINE_ZAPRET
+            profile.hybrid_mode = False
+            profile.strategy_args = list(DISCORD_STRATEGY)
         elif name.startswith("YouTube"):
             # Проверенная стратегия YouTube: ByeDPI с компактной комбинацией
             # -o1 -s1 -r1+s -r-5+se (см. BYEDPI_PRESETS[0]).
@@ -357,10 +365,13 @@ class ProfileStore:
             self._save_locked()
 
     def _sync_alecaframe_defaults(self) -> None:
-        """Мягкая синхронизация CDN-доменов для профиля AlecaFrame.
+        """Мягкая синхронизация доменов и боевого Zapret для AlecaFrame.
 
         Если в загруженном configs/profiles.json у профиля id == "alecaframe"
-        не хватает CDN-доменов из ALECAFRAME_DOMAINS — дополняем их и сохраняем.
+        не хватает доменов из ALECAFRAME_DOMAINS (включая ``api.alecaframe.io``
+        и ``cloudfront.net``) — дополняем их. Если профиль всё ещё сидит на
+        ``active_engine == "byedpi"`` — переводим на zapret с боевой
+        DISCORD_STRATEGY (``hybrid_mode=False``). Файл сохраняем при изменениях.
         """
         alecaframe_profile = next((p for p in self._profiles if p.id == "alecaframe"), None)
         if alecaframe_profile is None:
@@ -375,16 +386,24 @@ class ProfileStore:
             alecaframe_profile.domains = list(alecaframe_profile.domains) + list(missing)
             changed = True
 
+        if alecaframe_profile.active_engine == ENGINE_BYEDPI:
+            alecaframe_profile.active_engine = ENGINE_ZAPRET
+            alecaframe_profile.hybrid_mode = False
+            alecaframe_profile.strategy_args = list(DISCORD_STRATEGY)
+            changed = True
+
         if changed:
-            log.info("Профиль AlecaFrame: синхронизированы CDN-домены")
+            log.info("Профиль AlecaFrame: синхронизированы CDN-домены и боевой Zapret")
             self._save_locked()
 
     def _sync_little_genius_defaults(self) -> None:
-        """Мягкая синхронизация доменов для профиля Little Genius.
+        """Мягкая синхронизация доменов и боевого Zapret для Little Genius.
 
         Если в загруженном configs/profiles.json у профиля id == "little_genius"
-        пустой список доменов или не хватает доменов из LITTLE_GENIUS_DOMAINS —
-        дополняем их и сохраняем profiles.json.
+        пустой список доменов или не хватает доменов из LITTLE_GENIUS_DOMAINS
+        (включая ``cloudfront.net``) — дополняем их. Если профиль всё ещё сидит
+        на ``active_engine == "byedpi"`` — переводим на zapret с боевой
+        DISCORD_STRATEGY (``hybrid_mode=False``). Файл сохраняем при изменениях.
         """
         little_genius_profile = next((p for p in self._profiles if p.id == "little_genius"), None)
         if little_genius_profile is None:
@@ -399,8 +418,14 @@ class ProfileStore:
             little_genius_profile.domains = list(little_genius_profile.domains) + list(missing)
             changed = True
 
+        if little_genius_profile.active_engine == ENGINE_BYEDPI:
+            little_genius_profile.active_engine = ENGINE_ZAPRET
+            little_genius_profile.hybrid_mode = False
+            little_genius_profile.strategy_args = list(DISCORD_STRATEGY)
+            changed = True
+
         if changed:
-            log.info("Профиль Little Genius: синхронизированы домены avakot/soulmap/wiki")
+            log.info("Профиль Little Genius: синхронизированы домены avakot/soulmap/wiki и Zapret")
             self._save_locked()
 
     def all(self) -> list[Profile]:

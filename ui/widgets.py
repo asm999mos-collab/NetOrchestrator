@@ -6,7 +6,16 @@ import logging
 from pathlib import Path
 
 import shiboken6
-from PySide6.QtCore import QThreadPool, Qt, Signal, Slot
+from PySide6.QtCore import QThreadPool, QPointF, QRectF, Qt, Signal, Slot
+from PySide6.QtGui import (
+    QColor,
+    QLinearGradient,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -418,6 +427,224 @@ def _safe_emit(dialog: QWidget, signal, *args) -> None:
         log.debug("Диалог уже закрыт — сигнал не отправлен")
 
 
+class ServiceIconWidget(QWidget):
+    """Фирменная векторная иконка сервиса 34×34 px (скруглённый квадрат 9 px).
+
+    Рисуется через :class:`QPainter` по ``profile.id`` / ``profile.name`` —
+    никаких внешних файлов картинок в сборке не нужно:
+
+    * ``discord`` — фиолетовый ``#5865F2`` с белой эмблемой геймпада;
+    * ``youtube`` — красный ``#DC2626`` с белым треугольником Play;
+    * ``telegram`` — голубой ``#0284C7`` с белым бумажным самолётиком;
+    * ``rutracker`` — оранжево-синий бейдж со стрелкой-магнитом;
+    * ``alecaframe`` — бирюзовый ``#0D9488`` с геометрическим ромбом;
+    * ``little_genius`` — изумрудный ``#059669`` с кристаллом-искрой;
+    * ``gemini`` — сине-фиолетовый ``#4F46E5`` с четырёхконечной звездой;
+    * прочие пользовательские карточки — графит ``#1E293B`` со щитом и
+      первой буквой названия.
+    """
+
+    SIZE = 34
+    RADIUS = 9
+
+    #: id/names профиля → (верхний цвет фона, нижний цвет фона).
+    PALETTES: dict[str, tuple[str, str]] = {
+        "discord": ("#5865F2", "#4752C4"),
+        "youtube": ("#DC2626", "#B91C1C"),
+        "telegram": ("#0284C7", "#0369A1"),
+        "rutracker": ("#F97316", "#1D4ED8"),
+        "alecaframe": ("#0D9488", "#0E7490"),
+        "little_genius": ("#059669", "#B45309"),
+        "gemini": ("#4F46E5", "#7C3AED"),
+    }
+    #: Графитовый фон для пользовательских карточек.
+    FALLBACK_PALETTE = ("#1E293B", "#0F172A")
+
+    def __init__(self, profile: Profile, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._profile = profile
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setAccessibleName(f"Иконка сервиса {profile.name or profile.id}")
+        self.setToolTip(profile.name or profile.id)
+
+    # ------------------------------------------------------------------
+    @property
+    def service_key(self) -> str:
+        """Ключ палитры/эмблемы: ``profile.id`` либо нормализованное имя."""
+        return _service_key(self._profile)
+
+    def set_profile(self, profile: Profile) -> None:
+        """Меняет профиль (иконка перерисовывается)."""
+        self._profile = profile
+        self.setToolTip(profile.name or profile.id)
+        self.update()
+
+    # ------------------------------------------------------------------
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 - сигнатура Qt
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+
+        rect = QRectF(0.5, 0.5, self.SIZE - 1.0, self.SIZE - 1.0)
+        top, bottom = self.PALETTES.get(self.service_key, self.FALLBACK_PALETTE)
+        gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        gradient.setColorAt(0.0, QColor(top))
+        gradient.setColorAt(1.0, QColor(bottom))
+        painter.setBrush(gradient)
+        painter.drawRoundedRect(rect, self.RADIUS, self.RADIUS)
+
+        # Тонкая светлая кромка — карточка читается на графитовом фоне.
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 38), 1.0))
+        painter.drawRoundedRect(rect, self.RADIUS, self.RADIUS)
+
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#FFFFFF"))
+        key = self.service_key
+        if key == "discord":
+            self._paint_gamepad(painter)
+        elif key == "youtube":
+            self._paint_play(painter)
+        elif key == "telegram":
+            self._paint_paper_plane(painter)
+        elif key == "rutracker":
+            self._paint_magnet(painter)
+        elif key == "alecaframe":
+            self._paint_diamond(painter)
+        elif key == "little_genius":
+            self._paint_crystal(painter)
+        elif key == "gemini":
+            self._paint_star(painter)
+        else:
+            self._paint_shield(painter)
+        painter.end()
+
+    # ------------------------------------------------------------------
+    # Эмблемы (координаты в системе 34×34)
+    # ------------------------------------------------------------------
+    def _paint_gamepad(self, painter: QPainter) -> None:
+        """Discord: белый силуэт геймпада (корпус + две ручки + крестовина)."""
+        painter.setBrush(QColor("#FFFFFF"))
+        # Корпус и «ручки» — единый силуэт контроллера.
+        painter.drawRoundedRect(QRectF(5.0, 11.0, 24.0, 11.0), 5.5, 5.5)
+        painter.drawEllipse(QRectF(5.0, 14.0, 9.0, 11.0))
+        painter.drawEllipse(QRectF(20.0, 14.0, 9.0, 11.0))
+        # Вырезы в цвете фона: крестовина слева, две кнопки справа.
+        painter.setBrush(QColor("#4752C4"))
+        painter.drawRect(QRectF(8.4, 16.6, 6.2, 2.0))
+        painter.drawRect(QRectF(10.5, 14.5, 2.0, 6.2))
+        painter.drawEllipse(QRectF(21.4, 15.4, 2.8, 2.8))
+        painter.drawEllipse(QRectF(24.6, 18.6, 2.8, 2.8))
+
+    def _paint_play(self, painter: QPainter) -> None:
+        """YouTube: белый треугольник Play."""
+        painter.setBrush(QColor("#FFFFFF"))
+        painter.drawPolygon(QPolygonF([
+            QPointF(13.0, 10.0), QPointF(13.0, 24.0), QPointF(25.0, 17.0),
+        ]))
+
+    def _paint_paper_plane(self, painter: QPainter) -> None:
+        """Telegram: белый бумажный самолётик."""
+        painter.setBrush(QColor("#FFFFFF"))
+        painter.drawPolygon(QPolygonF([
+            QPointF(5.5, 17.2), QPointF(28.5, 8.0), QPointF(24.0, 26.5),
+            QPointF(17.6, 21.4), QPointF(14.4, 25.0), QPointF(13.4, 18.6),
+        ]))
+        # Тень под крылом — читаемость эмблемы.
+        painter.setBrush(QColor("#0369A1"))
+        painter.drawPolygon(QPolygonF([
+            QPointF(13.4, 18.6), QPointF(24.0, 26.5), QPointF(17.6, 21.4),
+        ]))
+
+    def _paint_magnet(self, painter: QPainter) -> None:
+        """RuTracker: подкова-магнит (белая дуга + разноцветные полюса)."""
+        painter.setBrush(Qt.NoBrush)
+        pen = QPen(QColor("#FFFFFF"), 3.4)
+        pen.setCapStyle(Qt.FlatCap)
+        painter.setPen(pen)
+        # Верхняя половина подковы: концы дуги — на линии y=18.
+        painter.drawArc(QRectF(8.0, 9.0, 18.0, 18.0), 0 * 16, 180 * 16)
+        # Полюса ( ножки подковы ): левый — оранжевый, правый — синий.
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#FDBA74"))
+        painter.drawRect(QRectF(8.0, 17.5, 3.4, 7.5))
+        painter.setBrush(QColor("#93C5FD"))
+        painter.drawRect(QRectF(22.6, 17.5, 3.4, 7.5))
+
+    def _paint_diamond(self, painter: QPainter) -> None:
+        """AlecaFrame: геометрический ромб в рамке."""
+        painter.setBrush(Qt.NoBrush)
+        pen = QPen(QColor("#FFFFFF"), 1.8)
+        pen.setJoinStyle(Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.drawPolygon(QPolygonF([
+            QPointF(17.0, 7.5), QPointF(26.5, 17.0),
+            QPointF(17.0, 26.5), QPointF(7.5, 17.0),
+        ]))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#FFFFFF"))
+        painter.drawPolygon(QPolygonF([
+            QPointF(17.0, 12.5), QPointF(21.5, 17.0),
+            QPointF(17.0, 21.5), QPointF(12.5, 17.0),
+        ]))
+
+    def _paint_crystal(self, painter: QPainter) -> None:
+        """Little Genius: кристалл-искра (гранёный ромб с бликом)."""
+        painter.setBrush(QColor("#FFFFFF"))
+        painter.drawPolygon(QPolygonF([
+            QPointF(17.0, 6.5), QPointF(24.0, 15.0), QPointF(17.0, 27.5),
+            QPointF(10.0, 15.0),
+        ]))
+        painter.setBrush(QColor("#059669"))
+        painter.drawPolygon(QPolygonF([
+            QPointF(17.0, 6.5), QPointF(24.0, 15.0), QPointF(17.0, 15.0),
+        ]))
+        # Искра сверху.
+        painter.setBrush(QColor("#FDE68A"))
+        painter.drawPolygon(QPolygonF([
+            QPointF(26.0, 5.5), QPointF(27.6, 9.4), QPointF(31.5, 11.0),
+            QPointF(27.6, 12.6), QPointF(26.0, 16.5), QPointF(24.4, 12.6),
+            QPointF(20.5, 11.0), QPointF(24.4, 9.4),
+        ]))
+
+    def _paint_star(self, painter: QPainter) -> None:
+        """Gemini: четырёхконечная звезда."""
+        painter.setBrush(QColor("#FFFFFF"))
+        painter.drawPolygon(QPolygonF([
+            QPointF(17.0, 6.0), QPointF(20.0, 14.0), QPointF(28.0, 17.0),
+            QPointF(20.0, 20.0), QPointF(17.0, 28.0), QPointF(14.0, 20.0),
+            QPointF(6.0, 17.0), QPointF(14.0, 14.0),
+        ]))
+
+    def _paint_shield(self, painter: QPainter) -> None:
+        """Прочие профили: светлый щит с первой буквой названия."""
+        painter.setBrush(QColor("#E2E8F0"))
+        painter.drawPolygon(QPolygonF([
+            QPointF(17.0, 7.0), QPointF(25.5, 10.5), QPointF(25.5, 18.0),
+            QPointF(17.0, 27.0), QPointF(8.5, 18.0), QPointF(8.5, 10.5),
+        ]))
+        letter = (self._profile.name or "?").strip()
+        glyph = letter[0].upper() if letter else "?"
+        painter.setPen(QPen(QColor("#1E293B")))
+        font = painter.font()
+        font.setPixelSize(11)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(QRectF(8.5, 9.5, 17.0, 14.0), Qt.AlignCenter, glyph)
+
+
+def _service_key(profile: Profile) -> str:
+    """Ключ эмблемы: ``profile.id``, иначе подстрока по названию сервиса."""
+    profile_id = (getattr(profile, "id", "") or "").strip().lower()
+    if profile_id in ServiceIconWidget.PALETTES:
+        return profile_id
+    name = (getattr(profile, "name", "") or "").lower()
+    for key in ServiceIconWidget.PALETTES:
+        if key.replace("_", " ") in name or key in name.replace(" ", ""):
+            return key
+    return profile_id
+
+
 class AppCard(QFrame):
     """Карточка профиля: название, привязки, движок, тумблер, калибровка.
 
@@ -442,11 +669,13 @@ class AppCard(QFrame):
         self.setProperty("cardEnabled", profile.enabled)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(8)
 
         header = QHBoxLayout()
         header.setSpacing(10)
+        # Фирменная векторная иконка сервиса (34×34) вместо простыни доменов.
+        self._icon = ServiceIconWidget(profile, self)
         self._title = QLabel(profile.name, self)
         self._title.setObjectName("CardTitle")
         # Бейдж движка: если hybrid_mode=True, показываем "ByeDPI + Zapret".
@@ -464,27 +693,16 @@ class AppCard(QFrame):
         self._toggle.setChecked(profile.enabled)
         self._toggle.setToolTip("Включить/выключить профиль")
         self._toggle.toggled.connect(self._on_toggled)
-        header.addWidget(self._title)
-        header.addStretch(1)
-        header.addWidget(self._engine_badge)
-        header.addWidget(self._badge)
+        header.addWidget(self._icon, 0, Qt.AlignTop)
+        header.addWidget(self._title, 1)
+        header.addWidget(self._engine_badge, 0, Qt.AlignTop)
+        header.addWidget(self._badge, 0, Qt.AlignTop)
         header.addWidget(self._toggle)
         root.addLayout(header)
 
-        meta_lines = []
-        if profile.processes:
-            meta_lines.append("Процессы: " + ", ".join(profile.processes))
-        if profile.domains:
-            meta_lines.append("Домены: " + ", ".join(profile.domains))
-        if profile.local_port:
-            meta_lines.append(f"Локальный порт: 127.0.0.1:{profile.local_port}")
-        if not meta_lines:
-            meta_lines.append("Привязки не заданы")
-        self._meta = QLabel("\n".join(meta_lines), self)
-        self._meta.setObjectName("CardMeta")
-        self._meta.setWordWrap(True)
-        root.addWidget(self._meta)
-
+        # Лицевая сторона карточки чистая: список доменов больше не выводится
+        # простынёй — он редактируется в ProfileSettingsDialog («Настроить»).
+        # Остался только компактный статус работы/калибровки.
         self._status = QLabel("", self)
         self._status.setObjectName("CardMeta")
         self._status.setWordWrap(True)
@@ -501,7 +719,8 @@ class AppCard(QFrame):
         row1 = QHBoxLayout()
         row1.setSpacing(8)
         self._calibrate_btn = QPushButton("Калибровка", self)
-        self._calibrate_btn.setObjectName("Ghost")
+        # Главная акцентная кнопка карточки — чистый индиго Magnitude Dark.
+        self._calibrate_btn.setObjectName("Primary")
         self._calibrate_btn.setCursor(Qt.PointingHandCursor)
         self._calibrate_btn.setToolTip(
             "Быстрая калибровка: проверка сохранённой стратегии на 3–5 "
@@ -509,7 +728,10 @@ class AppCard(QFrame):
         )
         self._calibrate_btn.clicked.connect(lambda: self.calibrate.emit(self._profile.id))
         # Этап 4Б-2: отдельная кнопка глубокой калибровки рядом с обычной.
-        self._deep_calibrate_btn = QPushButton("Глубокая калибровка", self)
+        # Короткая подпись — длинная «Глубокая калибровка» (242px) раздувала
+        # минимальную ширину карточки выше 390px, и две колонки не вставали
+        # в окно 860px. Полное описание — в тултипе.
+        self._deep_calibrate_btn = QPushButton("Глубокая", self)
         self._deep_calibrate_btn.setObjectName("Ghost")
         self._deep_calibrate_btn.setCursor(Qt.PointingHandCursor)
         self._deep_calibrate_btn.setToolTip(

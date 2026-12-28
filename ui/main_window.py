@@ -34,7 +34,7 @@ from core.profiles import ENGINE_BYEDPI, ProfileStore
 from core.settings import SettingsStore
 from core.updater import Updater
 from core.watchdog import Watchdog
-from ui.styles import QSS
+from ui.styles import APP_STYLESHEET
 from ui.widgets import AddAppDialog, AppCard, EditAppDialog, SettingsDialog
 
 log = logging.getLogger("netorchestrator.ui")
@@ -227,7 +227,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("NetOrchestrator")
         self.resize(1080, 720)
         self.setMinimumSize(860, 560)
-        self.setStyleSheet(QSS)
+        self.setStyleSheet(APP_STYLESHEET)
 
         self._build_ui()
         self._reload_cards()
