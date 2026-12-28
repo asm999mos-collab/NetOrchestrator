@@ -16,24 +16,35 @@
 
 * в ``dns.rules`` нет ссылок на необъявленные ``rule_set`` (например
   ``geosite-telegram``) — вместо них явные ``domain_suffix``;
-* DoH-резолвер не детурится в ``block`` (иначе получался цикл: DNS нужен,
-  чтобы достучаться до сервера, который нужен, чтобы достучаться до DNS);
+* DNS-схема выровнена с надёжной probe-схемой
+  (:meth:`core.calibrator.Calibrator._build_probe_config`): ``dns_direct``
+  (UDP 77.88.8.8) + ``dns_proxy`` (UDP 1.1.1.1 в туннеле). DoH
+  ``cloudflare-dns.com`` отсекается DPI — процесс виснет на нём при
+  старте, поэтому DoH в боевом конфиге не используется;
 * транспорт VLESS описан блоком ``transport``, а не ``network``/``ws_opts``.
 
 Отличия от конфига «до 1.14» (sing-box 1.14.11 падает с FATAL без них):
 
 * ``route.default_domain_resolver`` обязателен: без него резолв исходящих
   подключений (direct/proxy/byedpi-*) запрещён начиная с 1.12 и удалён в
-  1.14 — указываем тег локального DNS-сервера из ``dns.servers``;
+  1.14 — указываем тег ``dns_direct`` из ``dns.servers``;
+* у каждого dialer-outbound (``direct``, ``fallback``, ``byedpi-*``) есть
+  ``domain_resolver: "dns_direct"`` — иначе 1.14 отказывается резолвить
+  адрес сервера outbound (FATAL ``missing domain resolver for domain
+  server address``);
 * ``dns.independent_cache`` удалён из схемы 1.14 — кэш теперь всегда
   независимый, поле только даёт WARN и будет удалено в 1.16;
 * поле ``server`` в ``route.rules`` удалено в 1.14 (FATAL: unknown field) —
   выбор DNS-сервера для доменов задаётся только записями ``dns.rules``;
 * в ``dns.servers`` нет ``"detour": "direct"``: direct-outbound пуст, и
   детур в него — FATAL ``detour to an empty direct outbound makes no
-  sense``. DoH детурится только в резервный outbound, а без него получает
-  IP-адрес вместо доменного имени (иначе FATAL ``missing domain resolver
-  for domain server address``).
+  sense``. ``dns_proxy`` детурится только в резервный outbound, а без него
+  идёт вообще без детура;
+* при активном ``tun``-inbound первое правило ``route.rules`` —
+  ``process_name: [sing-box.exe, ciadpi.exe, winws.exe] -> direct``:
+  трафик самих движков не должен снова попадать в TUN (иначе петля
+  маршрутизации: пакеты туннеля перехватываются ``auto_route`` и ходят
+  по кругу).
 """
 
 from __future__ import annotations
@@ -45,7 +56,7 @@ import sys
 from pathlib import Path
 
 from .profiles import ENGINE_BYEDPI, ENGINE_SINGBOX, ENGINE_ZAPRET, Profile
-from .settings import Settings, parse_doh_url, parse_fallback_url
+from .settings import Settings, parse_fallback_url
 from .updater import RouteLists
 
 log = logging.getLogger("netorchestrator.singbox")
@@ -55,19 +66,18 @@ TUN_TAG = "tun-in"
 DIRECT_TAG = "direct"
 BLOCK_TAG = "block"
 FALLBACK_TAG = "fallback"
-DNS_TAG = "remote-doh"
-LOCAL_DNS_TAG = "local-dns"
+#: Прямой UDP-резолвер (Яндекс.DNS 77.88.8.8): резолвит адреса серверов
+#: outbound'ов (``domain_resolver``) и direct-трафик. DoH
+#: ``cloudflare-dns.com`` отсекается DPI — процесс виснет на нём, поэтому
+#: боевой конфиг использует эту схему вместо DoH (она же — в probe-конфиге
+#: ``calibrator._build_probe_config``).
+DNS_DIRECT_TAG = "dns_direct"
+#: Резолвер внутри туннеля (1.1.1.1 через резервный outbound).
+DNS_PROXY_TAG = "dns_proxy"
 
 #: Адреса TUN-интерфейса (документированный диапазон sing-box).
 TUN_ADDRESS = ("172.19.0.1/30", "fdfe:dcba:9876::1/126")
 TUN_INTERFACE = "NetOrch"
-
-#: IP DoH-сервера на случай, когда резервного outbound нет.
-#: Доменное имя в ``dns.servers[].server`` sing-box 1.14+ резолвит через
-#: ``domain_resolver``; без детура и без резервного туннеля резолвить нечем —
-#: процесс падает с ``missing domain resolver for domain server address``.
-#: Литеральный IP этого требования не создаёт.
-DOH_FALLBACK_IP = "1.1.1.1"
 
 #: Куда направить трафик из баз IP/CIDR.
 IPSET_RULESET_PREFIX = "ipset-"
@@ -110,57 +120,33 @@ def allocate_port(host: str, start: int, end: int, used: set[int] | None = None)
 # ----------------------------------------------------------------------
 # Вспомогательные конструкторы секций
 # ----------------------------------------------------------------------
-def _is_ip_address(host: str) -> bool:
-    """Строка — литеральный IPv4/IPv6 адрес (а не доменное имя)."""
-    try:
-        socket.inet_pton(socket.AF_INET, host)
-        return True
-    except OSError:
-        pass
-    try:
-        socket.inet_pton(socket.AF_INET6, host)
-        return True
-    except OSError:
-        return False
-
-
 def _dns_section(settings: Settings, fallback_ready: bool) -> dict:
-    """Секция ``dns`` без ссылок на необъявленные rule_set.
+    """Секция ``dns``: надёжная схема 1.14 (та же, что в probe-конфиге).
 
-    sing-box 1.14+ запрещает ``"detour": "direct"`` в ``dns.servers``:
-    direct-outbound пуст, и детур в него — бессмысленный цикл
-    (FATAL: ``detour to an empty direct outbound makes no sense``).
-    Поэтому локальный DNS-сервер идёт вообще без ``detour``.
-
-    DoH-резолвер детурится только в резервный outbound:
-
-    * ``fallback_ready == True`` — ``detour`` на ``FALLBACK_TAG``; домен
-      ``cloudflare-dns.com`` резолвится через туннель, детур обязателен;
-    * ``fallback_ready == False`` — детура нет, а значит и резолвера для
-      доменного имени сервера нет: подставляем IP ``DOH_FALLBACK_IP``,
-      иначе FATAL ``missing domain resolver for domain server address``.
+    * ``dns_direct`` — прямой UDP-резолвер 77.88.8.8 (Яндекс.DNS):
+      резолвит адреса серверов outbound'ов (``domain_resolver``) и
+      direct-трафик. DoH ``cloudflare-dns.com`` отсекается DPI, и процесс
+      виснет на нём при старте — DoH в боевом конфиге не используется;
+    * ``dns_proxy`` — 1.1.1.1 внутри туннеля (``detour`` на fallback).
+      Без резервного outbound детура нет: детур в пустой direct-outbound —
+      FATAL в 1.14+ (``detour to an empty direct outbound makes no
+      sense``);
+    * ``final`` — ``dns_proxy`` при готовом туннеле, иначе ``dns_direct``.
     """
-    doh = parse_doh_url(settings.doh_url)
+    servers: list[dict] = [
+        {"tag": DNS_DIRECT_TAG, "type": "udp", "server": "77.88.8.8"},
+    ]
+    proxy_server: dict = {"tag": DNS_PROXY_TAG, "type": "udp", "server": "1.1.1.1"}
     if fallback_ready:
-        doh_server = {"tag": DNS_TAG, **doh, "detour": FALLBACK_TAG}
-    else:
-        # Домен без детура и без domain_resolver процесс не поднимет.
-        server = doh["server"] if _is_ip_address(doh["server"]) else DOH_FALLBACK_IP
-        if server != doh["server"]:
-            log.info(
-                "DoH %s без резервного outbound: резолв недоступен, использую IP %s",
-                doh["server"], server,
-            )
-        doh_server = {"tag": DNS_TAG, **doh, "server": server}
-    # Без detour: direct-outbound пуст, детур в него — FATAL в 1.14+.
-    local_server = {"tag": LOCAL_DNS_TAG, "type": "udp", "server": "8.8.8.8"}
+        proxy_server["detour"] = FALLBACK_TAG
+    servers.append(proxy_server)
 
     return {
-        "servers": [doh_server, local_server],
+        "servers": servers,
         # Явные домены вместо rule_set: "geosite-telegram" — такой набор
         # в конфиге не объявлен и sing-box 1.11+ на нём падает.
         "rules": [],
-        "final": LOCAL_DNS_TAG,
+        "final": DNS_PROXY_TAG if fallback_ready else DNS_DIRECT_TAG,
         # independent_cache удалён в sing-box 1.14: кэш DNS всегда
         # независимый, поле только даёт WARN о deprecated.
         "reverse_mapping": True,
@@ -211,6 +197,9 @@ def _byedpi_outbound(profile: Profile) -> dict:
         "server": "127.0.0.1",
         "server_port": profile.local_port,
         "version": "5",
+        # 1.12+: у каждого dialer-outbound обязателен domain_resolver —
+        # без него 1.14 отказывается запускаться.
+        "domain_resolver": DNS_DIRECT_TAG,
     }
 
 
@@ -331,7 +320,9 @@ def build_config(
     active = [p for p in profiles if p.enabled]
 
     outbounds: list[dict] = [
-        {"type": "direct", "tag": DIRECT_TAG},
+        # domain_resolver обязателен у каждого dialer-outbound в 1.12+:
+        # без него 1.14 не резолвит адрес сервера исходящего подключения.
+        {"type": "direct", "tag": DIRECT_TAG, "domain_resolver": DNS_DIRECT_TAG},
         {"type": BLOCK_TAG, "tag": BLOCK_TAG},
     ]
     used_tags: set[str] = {DIRECT_TAG, BLOCK_TAG}
@@ -363,7 +354,10 @@ def build_config(
         if fallback is None:
             log.warning("Резервный URL не распознан: %s", fallback_url)
         else:
-            fallback_ready = add_outbound(fallback)
+            # domain_resolver: адрес сервера резервного узла (часто домен)
+            # резолвится напрямую через dns_direct — DoH-детур в 1.14
+            # виснет на отсекаемом DPI cloudflare-dns.com.
+            fallback_ready = add_outbound({**fallback, "domain_resolver": DNS_DIRECT_TAG})
     if not fallback_ready:
         # Шага 3 без резервного сервера быть не может — честно блокируем трафик.
         log.info("Резервный outbound не настроен — домены sing-box пойдут в block")
@@ -423,20 +417,21 @@ def build_config(
         # zapret-профили трафик не туннелируют: winws.exe перехватывает
         # пакеты сам. Но браузер через 127.0.0.1:10808 (mixed-inbound)
         # получил бы отравленные DNS-ответы от UDP 8.8.8.8 — поэтому
-        # домены явно направляются в DIRECT, а их резолв — в DoH (1.1.1.1).
+        # домены явно направляются в DIRECT, а их резолв — в dns_proxy
+        # (1.1.1.1, в туннеле при готовом fallback).
         if profile.active_engine == ENGINE_ZAPRET:
             rules.append({"domain_suffix": domains, "outbound": DIRECT_TAG})
-            dns_rules.append({"domain_suffix": domains, "server": DNS_TAG})
+            dns_rules.append({"domain_suffix": domains, "server": DNS_PROXY_TAG})
             continue
         tag = profile_outbound(profile)
         if tag is None:
             continue
         rule: dict = {"domain_suffix": domains, "outbound": tag}
-        # Домены туннеля резолвим через внешний DoH, иначе их «отравят» локально.
+        # Домены туннеля резолвим через внешний DNS, иначе их «отравят» локально.
         # В sing-box 1.14+ поле server в route.rules удалено (FATAL): выбор
-        # DNS-сервера задаётся только в dns.rules — там и направляем на DoH.
+        # DNS-сервера задаётся только в dns.rules — там и направляем на dns_proxy.
         if tag == FALLBACK_TAG:
-            dns_rules.append({"domain_suffix": domains, "server": DNS_TAG})
+            dns_rules.append({"domain_suffix": domains, "server": DNS_PROXY_TAG})
         rules.append(rule)
 
     # --- базы IP/CIDR и доменов из configs/lists/ -------------------------
@@ -450,13 +445,15 @@ def build_config(
                 # server в route.rules удалён в 1.14 — резолв rule-set'а
                 # доменов задаётся соответствующей записью в dns.rules.
                 rules.append({"rule_set": tag, "outbound": FALLBACK_TAG})
-                dns_rules.append({"rule_set": tag, "server": DNS_TAG})
+                dns_rules.append({"rule_set": tag, "server": DNS_PROXY_TAG})
 
     # --- inbounds ----------------------------------------------------------
     inbounds: list[dict] = [_mixed_inbound(settings)]
+    tun_active = False
     if process_profiles:
         if _is_admin():
             inbounds.append(_tun_inbound())
+            tun_active = True
             log.info(
                 "Добавлен tun-inbound: маршрутизация по процессам %s",
                 ", ".join(sorted({p for profile in process_profiles for p in profile.processes})),
@@ -468,6 +465,17 @@ def build_config(
                 ", ".join(sorted({p for profile in process_profiles for p in profile.processes})),
                 settings.mixed_port,
             )
+
+    # --- анти-петля TUN ------------------------------------------------------
+    # Трафик самих движков (sing-box/ciadpi/winws) не должен снова попадать
+    # в TUN: при auto_route пакеты туннеля перехватывались бы обратно и
+    # ходили по кругу — туннель не поднимался бы. Правило ставится ПЕРВЫМ в
+    # route.rules — раньше ip_cidr-правила Telegram и process_name-маршрутов.
+    if tun_active:
+        rules.insert(0, {
+            "process_name": ["sing-box.exe", "ciadpi.exe", "winws.exe"],
+            "outbound": DIRECT_TAG,
+        })
 
     dns: dict = _dns_section(settings, fallback_ready)
     if dns_rules:
@@ -484,8 +492,8 @@ def build_config(
             "auto_detect_interface": True,
             # Обязательное поле схемы 1.12+: без него sing-box 1.14+
             # завершается с FATAL — резолв исходящих подключений запрещён.
-            # Указываем тег локального DNS-сервера из dns.servers.
-            "default_domain_resolver": LOCAL_DNS_TAG,
+            # Указываем прямой UDP-резолвер dns_direct из dns.servers.
+            "default_domain_resolver": DNS_DIRECT_TAG,
         },
     }
 

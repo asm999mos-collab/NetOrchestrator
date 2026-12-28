@@ -28,6 +28,7 @@ import json
 import logging
 import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -37,6 +38,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlparse
+
+import httpx
 
 from .checker import check_via_proxy, quick_check
 from .free_nodes import (
@@ -65,7 +68,7 @@ from .profiles import (
     ProfileStore,
 )
 from .settings import parse_fallback_url
-from .singbox import DOH_FALLBACK_IP, FALLBACK_TAG, allocate_port
+from .singbox import FALLBACK_TAG, allocate_port
 
 log = logging.getLogger("netorchestrator.calibrator")
 
@@ -184,11 +187,46 @@ TELEGRAM_REQUIRED_URL = "https://api.telegram.org"
 #: Устаревшее имя альтернативных URL; логика проверки больше на них не
 #: опирается (достаточно ``api.telegram.org`` ИЛИ ``t.me``).
 TELEGRAM_ALT_URLS: tuple[str, ...] = ("https://t.me", "https://web.telegram.org")
+#: Дата-центр Telegram: обязательная проверка доступности на шаге 3.
+#: HTTP-запрос к ``https://149.154.167.50:443/`` через SOCKS5-туннель:
+#: любой ответ сервера (даже 4xx) означает, что туннель до Telegram жив.
+TELEGRAM_DC_IP = "149.154.167.50"
+TELEGRAM_DC_PORT = 443
 #: Служебные/технические домены, исключаемые из probe-URL не-YouTube
 #: профилей: без параметров видео они неинформативны, а wildcard-домены
 #: (``*.l.google.com``) вообще не являются хостами.
 SERVICE_HOST_MARKERS: tuple[str, ...] = ("googlevideo.com",)
 SERVICE_HOST_SUFFIXES: tuple[str, ...] = (".l.google.com",)
+
+
+def check_telegram_dc(proxy_url: str, timeout: float = FALLBACK_CHECK_TIMEOUT) -> bool:
+    """Проверка дата-центра Telegram ``149.154.167.50:443`` через туннель.
+
+    Обязательный шаг 3: HTTPS-запрос к ``https://149.154.167.50:443/``
+    через SOCKS5-прокси (``verify=False`` — сертификат выдан на домены
+    ``telegram.org``, а не на IP). Любой ответ сервера (включая 4xx)
+    означает, что туннель до дата-центра Telegram жив. Таймаут, обрыв
+    соединения или ошибка TLS — ``False``.
+    """
+    url = f"https://{TELEGRAM_DC_IP}:{TELEGRAM_DC_PORT}/"
+    client_kwargs: dict = {"timeout": timeout, "verify": False}
+    if proxy_url:
+        # httpx >= 0.28: аргумент ``proxies=`` удалён, используется ``proxy=``.
+        version = tuple(int(x) for x in httpx.__version__.split(".")[:2])
+        if version >= (0, 28):
+            client_kwargs["proxy"] = proxy_url
+        else:
+            client_kwargs["proxies"] = {"all://": proxy_url}
+    try:
+        with httpx.Client(**client_kwargs) as client:
+            client.get(url)
+        return True
+    except httpx.TimeoutException:
+        log.debug("check_telegram_dc(%s): таймаут", proxy_url)
+        return False
+    except (ssl.SSLError, httpx.HTTPError, OSError, ValueError, ImportError) as exc:
+        log.debug("check_telegram_dc(%s): %s", proxy_url, exc)
+        return False
 
 
 # ----------------------------------------------------------------------
@@ -1235,10 +1273,12 @@ class Calibrator:
 
         Для Telegram-профиля (несколько URL) узел считается живым, если
         ответил **хотя бы один** из ключевых URL: ``api.telegram.org``
-        **или** ``t.me``. ``web.telegram.org`` намеренно не участвует в
-        решении — он часто отвечает медленно и не должен отбрасывать
-        заведомо рабочий узел. Для одиночного URL достаточно его ответа;
-        для прочих наборов (не Telegram) должны ответить все.
+        **или** ``t.me``, **и** дата-центр Telegram ``149.154.167.50:443``
+        отвечает через тот же туннель (:func:`check_telegram_dc`).
+        ``web.telegram.org`` намеренно не участвует в решении — он часто
+        отвечает медленно и не должен отбрасывать заведомо рабочий узел.
+        Для одиночного URL достаточно его ответа; для прочих наборов
+        (не Telegram) должны ответить все.
         """
         if len(probe_urls) == 1:
             return quick_check(
@@ -1248,10 +1288,12 @@ class Calibrator:
                 min_bytes=0,
             )
         # Telegram: достаточно ответа хотя бы одного ключевого URL
-        # (api.telegram.org ИЛИ t.me) — см. докстринг.
+        # (api.telegram.org ИЛИ t.me) — см. докстринг. Дополнительно
+        # обязательна проверка дата-центра 149.154.167.50:443 через тот же
+        # туннель: узел годится, только если ответил ключевой URL И жив DC.
         core = [u for u in probe_urls if u in (TELEGRAM_REQUIRED_URL, "https://t.me")]
         if core:
-            with ThreadPoolExecutor(max_workers=len(core)) as executor:
+            with ThreadPoolExecutor(max_workers=len(core) + 1) as executor:
                 futures = [
                     executor.submit(
                         quick_check, url, proxy_url=proxy_url,
@@ -1259,7 +1301,9 @@ class Calibrator:
                     )
                     for url in core
                 ]
-                return any(f.result() for f in futures)
+                dc_future = executor.submit(check_telegram_dc, proxy_url)
+                urls_ok = any(f.result() for f in futures)
+                return urls_ok and dc_future.result()
         # Общий случай: все URL должны ответить.
         with ThreadPoolExecutor(max_workers=len(probe_urls)) as executor:
             futures = [

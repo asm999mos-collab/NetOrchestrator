@@ -236,18 +236,17 @@ QPushButton#SecondaryButton:disabled {{
     background: #12151C;
 }}
 
-/* ---------- Тумблер ---------- */
-QCheckBox#Toggle::indicator {{
-    width: 44px;
-    height: 24px;
-    border-radius: 12px;
-    background: {FIELD};
-    border: 1px solid {BORDER_SOFT};
-}}
-
-QCheckBox#Toggle::indicator:checked {{
-    background: {ACCENT};
-    border: 1px solid {ACCENT_HOVER};
+/* ---------- Кнопка питания (PowerPillButton) ---------- */
+/* Капсула рисуется целиком в paintEvent (QConicalGradient-обводка);
+   QSS только гасит стандартный фон/рамку кнопки, иначе QSS-стили
+   перекрывали бы собственную отрисовку виджета. */
+QPushButton#PowerPill,
+QPushButton#PowerPill:hover,
+QPushButton#PowerPill:pressed,
+QPushButton#PowerPill:disabled {{
+    background: transparent;
+    border: none;
+    padding: 0px;
 }}
 
 /* ---------- Поля ввода ---------- */

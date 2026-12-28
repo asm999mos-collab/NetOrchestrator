@@ -6,9 +6,11 @@ import logging
 from pathlib import Path
 
 import shiboken6
-from PySide6.QtCore import QThreadPool, QPointF, QRectF, Qt, Signal, Slot
+from PySide6.QtCore import QThreadPool, QPointF, QRectF, Qt, Signal, Slot, QTimer
 from PySide6.QtGui import (
     QColor,
+    QConicalGradient,
+    QFont,
     QIcon,
     QLinearGradient,
     QPainter,
@@ -753,6 +755,141 @@ def _service_key(profile: Profile) -> str:
     return profile_id
 
 
+class PowerPillButton(QPushButton):
+    """Единая кнопка питания: капсула 74×30px с надписью ВКЛ/ВЫКЛ.
+
+    Три состояния:
+
+    * ``off`` — тёмная капсула, серая обводка, «ВЫКЛ»;
+    * ``pending`` — вращающаяся ледяная коническая обводка
+      (:class:`QConicalGradient` + :class:`QTimer`): профиль включён и
+      ждёт подтверждения от движка;
+    * ``active`` — ровная ледяная обводка с мягким свечением, «ВКЛ».
+
+    Клик переключает состояние и эмитит :attr:`toggled`; за сохранение
+    состояния в хранилище отвечает MainWindow.
+    """
+
+    toggled = Signal(bool)
+
+    WIDTH = 74
+    HEIGHT = 30
+    RADIUS = 15
+
+    STATE_OFF = "off"
+    STATE_PENDING = "pending"
+    STATE_ACTIVE = "active"
+
+    #: Таймер вращения: кадр 30 мс, шаг 6° — полный оборот за 3 секунды.
+    TICK_MS = 30
+    TICK_STEP_DEG = 6.0
+
+    #: (фон, обводка, текст) для каждого состояния.
+    PALETTE = {
+        STATE_OFF: ("#161B26", "#2B3447", "#8B98B0"),
+        STATE_PENDING: ("#151D2B", "#263248", "#CBE7FF"),
+        STATE_ACTIVE: ("#1A2639", "#CBE7FF", "#E0F2FE"),
+    }
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("PowerPill")
+        self.setFixedSize(self.WIDTH, self.HEIGHT)
+        self.setCursor(Qt.PointingHandCursor)
+        self._state = self.STATE_OFF
+        self._angle = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(self.TICK_MS)
+        self._timer.timeout.connect(self._on_tick)
+        self.clicked.connect(self._on_clicked)
+
+    # ------------------------------------------------------------------
+    # Состояние
+    # ------------------------------------------------------------------
+    def state(self) -> str:
+        return self._state
+
+    def setState(self, state: str) -> None:
+        """Переключает состояние; ``pending`` запускает вращение обводки."""
+        if state not in self.PALETTE:
+            raise ValueError(f"неизвестное состояние кнопки: {state!r}")
+        self._state = state
+        if state == self.STATE_PENDING:
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def isChecked(self) -> bool:
+        """Профиль включён (любое состояние, отличное от ``off``)."""
+        return self._state != self.STATE_OFF
+
+    def setChecked(self, checked: bool) -> None:
+        """``True`` → ``pending`` (вращение до подтверждения движком),
+        ``False`` → ``off``."""
+        self.setState(self.STATE_PENDING if checked else self.STATE_OFF)
+
+    def _on_clicked(self) -> None:
+        if not self.isEnabled():
+            return
+        self.setChecked(not self.isChecked())
+        self.toggled.emit(self.isChecked())
+
+    def _on_tick(self) -> None:
+        self._angle = (self._angle + self.TICK_STEP_DEG) % 360.0
+        self.update()
+
+    # ------------------------------------------------------------------
+    # Отрисовка
+    # ------------------------------------------------------------------
+    def paintEvent(self, event: QPaintEvent) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        radius = self.RADIUS - 1
+
+        bg, border, text = self.PALETTE[self._state]
+        if not self.isEnabled():
+            # Приглушённая палитра: кнопка заблокирована (set_busy).
+            bg, border, text = "#12151D", "#232A3A", "#5A6478"
+
+        # Капсула: фон.
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(bg))
+        painter.drawRoundedRect(rect, radius, radius)
+
+        # Обводка по состоянию.
+        if self._state == self.STATE_PENDING and self.isEnabled():
+            # Вращающаяся ледяная коническая обводка: QConicalGradient —
+            # подкласс QBrush, QPen принимает его напрямую.
+            gradient = QConicalGradient(rect.center(), -self._angle)
+            gradient.setColorAt(0.0, QColor("#E0F2FE"))
+            gradient.setColorAt(0.12, QColor("#CBE7FF"))
+            gradient.setColorAt(0.30, QColor("#60A5FA"))
+            gradient.setColorAt(0.55, QColor("#263248"))
+            gradient.setColorAt(1.0, QColor("#E0F2FE"))
+            painter.setPen(QPen(gradient, 2.0))
+        elif self._state == self.STATE_ACTIVE and self.isEnabled():
+            # Мягкое ледяное свечение + ровная обводка.
+            painter.setPen(QPen(QColor(203, 231, 255, 70), 4.0))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(rect, radius, radius)
+            painter.setPen(QPen(QColor("#CBE7FF"), 1.5))
+        else:
+            painter.setPen(QPen(QColor(border), 1.0))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(rect, radius, radius)
+
+        # Надпись ВКЛ/ВЫКЛ.
+        font = QFont()
+        font.setBold(True)
+        font.setPixelSize(11)
+        painter.setFont(font)
+        painter.setPen(QColor(text))
+        painter.drawText(rect, Qt.AlignCenter, "ВКЛ" if self.isChecked() else "ВЫКЛ")
+
+
 class AppCard(QFrame):
     """Карточка профиля: название, привязки, движок, тумблер, калибровка.
 
@@ -793,20 +930,24 @@ class AppCard(QFrame):
             engine_label = ENGINE_LABELS.get(profile.active_engine, profile.active_engine)
         self._engine_badge = QLabel(engine_label, self)
         self._engine_badge.setObjectName("CardBadge")
-        self._badge = QLabel("ВКЛ", self)
-        self._badge.setObjectName("CardBadge")
-        self._badge.setProperty("on", profile.enabled)
-        self._toggle = QCheckBox(self)
-        self._toggle.setObjectName("Toggle")
-        self._toggle.setChecked(profile.enabled)
+        # Единая кнопка питания: капсула ВКЛ/ВЫКЛ с вращающейся ледяной
+        # обводкой в состоянии ожидания подтверждения движком.
+        self._toggle = PowerPillButton(self)
         self._toggle.setToolTip("Включить/выключить профиль")
         self._toggle.toggled.connect(self._on_toggled)
         header.addWidget(self._icon, 0, Qt.AlignTop)
         header.addWidget(self._title, 1)
         header.addWidget(self._engine_badge, 0, Qt.AlignTop)
-        header.addWidget(self._badge, 0, Qt.AlignTop)
-        header.addWidget(self._toggle)
+        header.addWidget(self._toggle, 0, Qt.AlignTop)
         root.addLayout(header)
+
+        # Начальное состояние из хранилища: включённый профиль считается
+        # подтверждённым (движок стартует по состоянию store), поэтому
+        # обводка ровная; вращение появляется только после клика
+        # пользователя — до подтверждения перезапуском движка.
+        self._toggle.setChecked(profile.enabled)
+        if profile.enabled:
+            self._toggle.setState(PowerPillButton.STATE_ACTIVE)
 
         # Лицевая сторона карточки чистая: список доменов больше не выводится
         # простынёй — он редактируется в ProfileSettingsDialog («Настроить»).
@@ -893,8 +1034,11 @@ class AppCard(QFrame):
         # Состояние меняет ProfileStore через MainWindow; карточка лишь
         # обновляет оформление и сообщает о намерении пользователя.
         self.setProperty("cardEnabled", checked)
-        self._badge.setText("ВКЛ" if checked else "ВЫКЛ")
-        self._badge.setProperty("on", checked)
+        # Клик пользователя — состояние «ожидание»: вращающаяся обводка,
+        # пока движок не подтвердит запуск (_on_engine_done → confirm_engine).
+        self._toggle.setState(
+            PowerPillButton.STATE_PENDING if checked else PowerPillButton.STATE_OFF
+        )
         self._sync_style()
         self.toggled.emit(self._profile.id, checked)
 
@@ -934,10 +1078,31 @@ class AppCard(QFrame):
         self._toggle.blockSignals(True)
         self._toggle.setChecked(enabled)
         self._toggle.blockSignals(False)
+        # Синхронизация из хранилища — подтверждённое состояние:
+        # включённый профиль получает ровную обводку без вращения.
+        self._toggle.setState(
+            PowerPillButton.STATE_ACTIVE if enabled else PowerPillButton.STATE_OFF
+        )
         self.setProperty("cardEnabled", enabled)
-        self._badge.setText("ВКЛ" if enabled else "ВЫКЛ")
-        self._badge.setProperty("on", enabled)
         self._sync_style()
+
+    def confirm_engine(self, running: bool, enabled: bool | None = None) -> None:
+        """Подтверждение состояния движком: вызывается MainWindow после
+        запуска/остановки движка.
+
+        Включённый профиль + запущенный движок → ровная обводка «ВКЛ»
+        (вращение прекращается); выключенный профиль → «ВЫКЛ».
+        ``enabled`` — свежее состояние из хранилища (профиль карточки может
+        устареть); без него берётся профиль карточки.
+        """
+        if enabled is None:
+            enabled = self._profile.enabled
+        if not enabled:
+            self._toggle.setState(PowerPillButton.STATE_OFF)
+        elif running:
+            self._toggle.setState(PowerPillButton.STATE_ACTIVE)
+        # Включён, но движок не подтверждён — состояние не трогаем
+        # (остаётся вращение «ожидания»).
 
     def set_engine(self, engine: str) -> None:
         """Обновляет бейдж движка, учитывая гибридный режим."""

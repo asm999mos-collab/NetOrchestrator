@@ -748,6 +748,7 @@ class MainWindow(QMainWindow):
         self._engine_worker = None
         self._log(message)
         self._update_engine_indicator()
+        self._sync_cards_engine_state(self._manager.is_running)
         self._flush_engine_queue()
 
     @Slot(str)
@@ -755,9 +756,25 @@ class MainWindow(QMainWindow):
         self._engine_worker = None
         self._log(message)
         self._update_engine_indicator()
+        # Кнопки включённых профилей остаются в состоянии «ожидания»
+        # (вращающаяся обводка) — движок не подтвердил запуск.
         if not self._shutting_down:
             QMessageBox.warning(self, "Движок", message)
         self._flush_engine_queue()
+
+    def _sync_cards_engine_state(self, running: bool) -> None:
+        """Синхронизирует кнопки питания карточек с состоянием движка.
+
+        После успешного применения конфига включённые профили получают
+        ровную ледяную обводку «ВКЛ» (вращение «ожидания» прекращается);
+        выключенные — «ВЫКЛ». Состояние берётся из хранилища свежим:
+        профиль карточки мог устареть.
+        """
+        for card in self._cards.values():
+            profile = self._store.get(card.profile_id)
+            if profile is None:
+                continue
+            card.confirm_engine(running, profile.enabled)
 
     def _flush_engine_queue(self) -> None:
         """Если во время работы воркера были изменения — применяем их сразу."""
