@@ -76,17 +76,29 @@ IGARECK_PER_SOURCE_QUOTA: int | None = None
 #: Квота узлов на каждый источник (не-igareck). None = безлимитно.
 OTHER_PER_SOURCE_QUOTA: int | None = None
 
-#: Максимальное число кандидатов до TCP-фильтра (суммарно). None = безлимитно.
-MAX_CANDIDATES: int | None = None
+#: Максимальное число сырых кандидатов до TCP-фильтра (суммарно).
+#: Без ограничения мировые списки давали 11 230 кандидатов, из-за чего
+#: многопоточный отбор висел минуты без обновления счётчика.
+MAX_RAW_CANDIDATES = 600
+
+#: Минимум кандидатов из приоритетных источников igareck, при недоборе
+#: которого добираемся общими источниками (до MAX_RAW_CANDIDATES).
+IGARECK_MIN_CANDIDATES = 250
+
+#: Максимум живых узлов, сохраняемых в кэш configs/free_nodes.json.
+MAX_CACHE_NODES = 250
 
 #: Таймаут одной загрузки источника, секунд.
 FETCH_TIMEOUT = 6.0
 
 #: Таймаут TCP-проверки одного узла, секунд.
-TCP_FILTER_TIMEOUT = 1.5
+TCP_FILTER_TIMEOUT = 0.8
 
 #: Количество воркеров для TCP-фильтра.
-TCP_FILTER_WORKERS = 80
+TCP_FILTER_WORKERS = 100
+
+#: Период обновления прогресс-счётчика TCP-фильтра (проверенных узлов).
+PROGRESS_EVERY = 50
 
 #: Схемы, которые считаем валидной ссылкой узла.
 _NODE_SCHEMES = ("vless://", "ss://", "socks5://", "socks://", "socks5h://", "vmess://")
@@ -303,21 +315,41 @@ def _write_cache(cache_path: Path, nodes: list[str]) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _tcp_filter(nodes: list[str], timeout: float = TCP_FILTER_TIMEOUT, workers: int = TCP_FILTER_WORKERS) -> list[tuple[str, float]]:
-    """Параллельный TCP-фильтр: возвращает список живых узлов с RTT."""
+def _tcp_filter(
+    nodes: list[str],
+    timeout: float = TCP_FILTER_TIMEOUT,
+    workers: int = TCP_FILTER_WORKERS,
+    progress_cb: Callable[[str], None] | None = None,
+) -> list[tuple[str, float]]:
+    """Параллельный TCP-фильтр: возвращает список живых узлов с RTT.
+
+    ``progress_cb`` вызывается каждые :data:`PROGRESS_EVERY` проверенных
+    узлов с живым счётчиком, чтобы карточка UI обновлялась и отбор не
+    выглядел зависшим.
+    """
     if not nodes:
         return []
     alive: list[tuple[str, float]] = []
+    total = len(nodes)
+    checked = 0
     with ThreadPoolExecutor(max_workers=min(workers, len(nodes))) as executor:
         futures = [executor.submit(_ping, link, timeout) for link in nodes]
         for future in as_completed(futures):
+            checked += 1
             try:
                 result = future.result()
             except Exception as exc:  # noqa: BLE001
                 log.debug("TCP-фильтр: ошибка — %s", exc)
-                continue
+                result = None
             if result is not None:
                 alive.append(result)
+            if progress_cb is not None and checked % PROGRESS_EVERY == 0:
+                try:
+                    progress_cb(
+                        f"Шаг 3: сетевой отбор {checked}/{total} (живых: {len(alive)})…"
+                    )
+                except Exception:  # noqa: BLE001 - сбой UI не роняет отбор
+                    log.debug("progress_cb TCP-фильтра завершился ошибкой")
     alive.sort(key=lambda item: item[1])
     return alive
 
@@ -332,9 +364,11 @@ def fetch_and_cache_nodes(
     """Возвращает список ссылок узлов, обновляя кэш при необходимости.
 
     * кэш существует, не старше ``max_age_sec`` и ``force=False`` — читаем его;
-    * иначе скачиваем все источники (недоступный пропускаем с warning),
-      фильтруем валидные ссылки (до ``MAX_CANDIDATES``), прогоняем через
-      50-поточный TCP-фильтр и сохраняем до ``MAX_POOL_SIZE`` живых узлов.
+    * иначе скачиваем источники (недоступный пропускаем с warning): сначала
+      приоритетные igareck-списки, при недоборе до ``IGARECK_MIN_CANDIDATES``
+      — общие источники; фильтруем валидные ссылки (до ``MAX_RAW_CANDIDATES``),
+      прогоняем через 100-поточный TCP-фильтр с живым прогресс-счётчиком и
+      сохраняем до ``MAX_CACHE_NODES`` живых узлов.
 
     Исключений не бросает: при полной недоступности сети возвращает
     устаревший кэш (если он есть) или пустой список.
@@ -347,38 +381,54 @@ def fetch_and_cache_nodes(
             return cached
 
     urls = tuple(sources) if sources else FREE_NODE_SOURCES
+    # Приоритетные источники igareck/vpn-configs-for-russia (~500-600 узлов,
+    # 99% рабочих из РФ) опрашиваются первыми и без обрезки; общие мировые
+    # списки подключаются только при недоборе до IGARECK_MIN_CANDIDATES.
+    igareck_urls = [u for u in urls if "igareck/vpn-configs-for-russia" in u]
+    other_urls = [u for u in urls if u not in igareck_urls]
     collected: list[str] = []
     seen: set[str] = set()
     try:
         with httpx.Client(timeout=FETCH_TIMEOUT, follow_redirects=True) as client:
-            for url in urls:
-                try:
-                    response = client.get(url)
-                    response.raise_for_status()
-                    text = response.text
-                except (httpx.HTTPError, OSError) as exc:
-                    log.warning("Источник свободных узлов недоступен (%s): %s", url, exc.__class__.__name__)
-                    continue
-                for link in extract_node_links(text):
-                    if is_censored_region_node(link):
+            def _collect(url_list: list[str]) -> None:
+                for url in url_list:
+                    if len(collected) >= MAX_RAW_CANDIDATES:
+                        return
+                    try:
+                        response = client.get(url)
+                        response.raise_for_status()
+                        text = response.text
+                    except (httpx.HTTPError, OSError) as exc:
+                        log.warning("Источник свободных узлов недоступен (%s): %s", url, exc.__class__.__name__)
                         continue
-                    if link not in seen:
-                        seen.add(link)
-                        collected.append(link)
-                if MAX_CANDIDATES is not None and len(collected) >= MAX_CANDIDATES:
-                    log.debug("Достигнут лимит кандидатов %d", MAX_CANDIDATES)
-                    break
+                    for link in extract_node_links(text):
+                        if is_censored_region_node(link):
+                            continue
+                        if link not in seen:
+                            seen.add(link)
+                            collected.append(link)
+                    if len(collected) >= MAX_RAW_CANDIDATES:
+                        log.debug("Достигнут лимит кандидатов %d", MAX_RAW_CANDIDATES)
+                        return
+
+            # 1. Приоритетные igareck-списки (до MAX_RAW_CANDIDATES).
+            _collect(igareck_urls)
+            # 2. Общие источники — только если igareck дал меньше
+            #    IGARECK_MIN_CANDIDATES; добираем до MAX_RAW_CANDIDATES.
+            if len(collected) < IGARECK_MIN_CANDIDATES:
+                _collect(other_urls)
     except OSError as exc:
         log.warning("Не удалось скачать свободные узлы: %s", exc)
 
-    candidates = filter_valid_nodes(collected, limit=MAX_CANDIDATES)
+    candidates = filter_valid_nodes(collected, limit=MAX_RAW_CANDIDATES)
     log.info("Свободные узлы: собрано %d валидных кандидатов из %d источников", len(candidates), len(urls))
 
     if progress_cb:
         progress_cb(f"Шаг 3: сетевой отбор живых узлов ({len(candidates)} кандидатов)…")
 
-    # 80-поточный TCP-фильтр: мёртвые узлы отбрасываются сразу.
-    alive = _tcp_filter(candidates)
+    # 100-поточный TCP-фильтр (timeout 0.8 с): мёртвые узлы отбрасываются
+    # сразу, прогресс-счётчик обновляется каждые PROGRESS_EVERY узлов.
+    alive = _tcp_filter(candidates, progress_cb=progress_cb)
     log.info("TCP-фильтр: %d живых узлов из %d кандидатов", len(alive), len(candidates))
 
     # Сортировка: vmess:// и ss:// из igareck первыми, затем vless:// из igareck,
@@ -389,6 +439,8 @@ def fetch_and_cache_nodes(
     nodes = igareck_vmess_ss + igareck_vless + others
     if MAX_POOL_SIZE is not None:
         nodes = nodes[:MAX_POOL_SIZE]
+    # Кэш держим компактным: не более MAX_CACHE_NODES живых узлов.
+    nodes = nodes[:MAX_CACHE_NODES]
 
     log.info("Свободные узлы: сохранено %d живых узлов (igareck vmess/ss: %d, vless: %d, остальные: %d)",
              len(nodes), len(igareck_vmess_ss), len(igareck_vless), len(others))

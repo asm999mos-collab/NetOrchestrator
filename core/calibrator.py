@@ -108,7 +108,9 @@ FREE_NODE_PING_TIMEOUT = 1.2
 FALLBACK_CHECK_TIMEOUT = 3.5
 #: Размер пачки параллельного батч-теста узлов Шага 3: по одному лёгкому
 #: временному sing-box на узел, все узлы пачки проверяются одновременно.
-FREE_NODE_BATCH_SIZE = 20
+#: Как только в пачке найден хотя бы один рабочий узел — подбор
+#: завершается немедленно (самый быстрый из найденных подключается).
+FREE_NODE_BATCH_SIZE = 25
 #: Диапазон портов временных sing-box батч-теста Шага 3. Не пересекается
 #: с mixed-портом (10808) и диапазоном локальных портов ByeDPI (10810-10899).
 PROBE_PORT_START = 21810
@@ -200,31 +202,47 @@ SERVICE_HOST_SUFFIXES: tuple[str, ...] = (".l.google.com",)
 
 
 def check_telegram_dc(proxy_url: str, timeout: float = FALLBACK_CHECK_TIMEOUT) -> bool:
-    """Проверка дата-центра Telegram ``149.154.167.50:443`` через туннель.
+    """Проверка дата-центра Telegram ``149.154.167.50:443`` через SOCKS5+TLS.
 
-    Обязательный шаг 3: HTTPS-запрос к ``https://149.154.167.50:443/``
-    через SOCKS5-прокси (``verify=False`` — сертификат выдан на домены
-    ``telegram.org``, а не на IP). Любой ответ сервера (включая 4xx)
-    означает, что туннель до дата-центра Telegram жив. Таймаут, обрыв
-    соединения или ошибка TLS — ``False``.
+    Устанавливает TCP-соединение через локальный SOCKS5-прокси к
+    ``TELEGRAM_DC_IP:TELEGRAM_DC_PORT`` и выполняет чистое TLS-рукопожатие
+    без отправки HTTP GET (так как DC Telegram — бинарный MTProto-шлюз).
     """
-    url = f"https://{TELEGRAM_DC_IP}:{TELEGRAM_DC_PORT}/"
-    client_kwargs: dict = {"timeout": timeout, "verify": False}
-    if proxy_url:
-        # httpx >= 0.28: аргумент ``proxies=`` удалён, используется ``proxy=``.
-        version = tuple(int(x) for x in httpx.__version__.split(".")[:2])
-        if version >= (0, 28):
-            client_kwargs["proxy"] = proxy_url
-        else:
-            client_kwargs["proxies"] = {"all://": proxy_url}
-    try:
-        with httpx.Client(**client_kwargs) as client:
-            client.get(url)
-        return True
-    except httpx.TimeoutException:
-        log.debug("check_telegram_dc(%s): таймаут", proxy_url)
+    from urllib.parse import urlparse
+
+    if not proxy_url:
         return False
-    except (ssl.SSLError, httpx.HTTPError, OSError, ValueError, ImportError) as exc:
+    parsed = urlparse(proxy_url)
+    proxy_host = parsed.hostname or "127.0.0.1"
+    proxy_port = parsed.port
+    if not proxy_port:
+        return False
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    try:
+        with socket.create_connection((proxy_host, proxy_port), timeout=timeout) as raw_sock:
+            raw_sock.settimeout(timeout)
+            # SOCKS5 greeting (no authentication: 0x05, 0x01, 0x00)
+            raw_sock.sendall(b"\x05\x01\x00")
+            greeting = raw_sock.recv(2)
+            if greeting != b"\x05\x00":
+                return False
+
+            # SOCKS5 CONNECT IPv4 (0x05, 0x01, 0x00, 0x01 + 4 байта IP + 2 байта порта)
+            ip_bytes = socket.inet_aton(TELEGRAM_DC_IP)
+            port_bytes = int(TELEGRAM_DC_PORT).to_bytes(2, "big")
+            raw_sock.sendall(b"\x05\x01\x00\x01" + ip_bytes + port_bytes)
+
+            reply = raw_sock.recv(10)
+            if len(reply) < 2 or reply[0] != 0x05 or reply[1] != 0x00:
+                return False
+
+            with ctx.wrap_socket(raw_sock, server_hostname=TELEGRAM_DC_IP) as tls_sock:
+                return tls_sock.cipher() is not None
+    except (OSError, ssl.SSLError, ValueError) as exc:
         log.debug("check_telegram_dc(%s): %s", proxy_url, exc)
         return False
 
@@ -958,11 +976,14 @@ class Calibrator:
         ``_probe_nodes_parallel``: умершие удаляются из обоих файлов, а если
         есть живой — сразу подключается самый быстрый.
 
-        Если живых в ``verified_nodes.json`` нет — прогоняет **все пачки по 30
-        штук до конца ``free_nodes.json``** (обновляя статус на карточке),
-        нерабочие удаляются через ``prune_dead_nodes()``, а все рабочие
-        сохраняются в ``configs/verified_nodes.json`` и подключается самый
-        быстрый (``working_nodes[0]``).
+        Если живых в ``verified_nodes.json`` нет — прогоняет **пачки по 25
+        штук** ``free_nodes.json`` (обновляя статус на карточке),
+        нерабочие удаляются через ``prune_dead_nodes()``. Как только в
+        пачке найден хотя бы один рабочий узел (прошедший проверку
+        ``api.telegram.org`` / ``t.me`` И ``check_telegram_dc`` по
+        SOCKS5+TLS) — все рабочие узлы пачки сохраняются в
+        ``configs/verified_nodes.json``, а подбор завершается немедленно:
+        подключается самый быстрый из найденных.
         """
         if self.cancel.is_set():
             return self._cancelled(profile.id)
@@ -1015,22 +1036,32 @@ class Calibrator:
             prune_dead_nodes(cache_path, verified_nodes)
             save_verified_nodes(verified_path, [])
 
-        # 2. Прогоняем все пачки по 30 штук до конца free_nodes.json.
+        # 2. Прогоняем пачки по FREE_NODE_BATCH_SIZE (25) узлов. Как только
+        #    в текущей пачке найден хотя бы один рабочий узел — сохраняем
+        #    все рабочие узлы пачки в verified_nodes.json, удаляем не
+        #    сработавшие из free_nodes.json и сразу подключаем самый
+        #    быстрый из найденных (не дожидаясь проверки остальных сотен).
         total = len(nodes)
-        working_nodes: list[str] = []
         checked = 0
         for start in range(0, total, FREE_NODE_BATCH_SIZE):
             if self.cancel.is_set():
                 return self._cancelled(profile.id)
             batch = nodes[start : start + FREE_NODE_BATCH_SIZE]
-            report(profile.id, f"Шаг 3: проверено {checked}/{total} (рабочих: {len(working_nodes)})…")
-            alive = self._probe_nodes_parallel(profile, batch)
+            report(profile.id, f"Шаг 3: проверено {checked}/{total} (рабочих: 0)…")
+            working_nodes = self._probe_nodes_parallel_all(profile, batch)
             checked += len(batch)
-            if alive is not None:
-                working_nodes.append(alive)
-                # Если нашли живой — сохраняем и подключаем.
+            if working_nodes:
+                # Не сработавшие узлы пачки — удаляем из free_nodes.json.
+                dead = [node for node in batch if node not in working_nodes]
+                if dead:
+                    prune_dead_nodes(cache_path, dead)
+                # Сохраняем все рабочие узлы пачки и подключаем самый
+                # быстрый из найденных (первый в порядке завершения
+                # проверок — самый быстрый отклик).
                 save_verified_nodes(verified_path, working_nodes)
-                self._save_tunnel_node(profile, working_nodes[0])
+                fastest = working_nodes[0]
+                report(profile.id, f"Шаг 3: найден рабочий узел — подключаю {fastest}")
+                self._save_tunnel_node(profile, fastest)
                 try:
                     self._manager.start(self._store.all())
                 except EngineError as exc:
@@ -1124,6 +1155,65 @@ class Calibrator:
                 # проверку и сами остановят свои временные sing-box.
                 executor.shutdown(wait=False, cancel_futures=True)
         return None
+
+    def _probe_nodes_parallel_all(
+        self,
+        profile: Profile,
+        candidates: list[str],
+        batch_size: int = FREE_NODE_BATCH_SIZE,
+    ) -> list[str]:
+        """Батч-тест пачки узлов: **все** рабочие URL пачки в порядке отклика.
+
+        В отличие от :meth:`_probe_nodes_parallel` (возвращает первый
+        живой и сворачивает воркеров) этот метод дожидается завершения
+        всех воркеров пачки и возвращает список всех прошедших проверку
+        узлов (``api.telegram.org`` / ``t.me`` И ``check_telegram_dc``
+        для Telegram-профилей). Порядок — завершение проверок, т.е.
+        самый быстрый узел первым. Пустой список — пачка целиком мёртвая.
+        """
+        probe_urls = (
+            list(TELEGRAM_PROBE_URLS)
+            if is_telegram_profile(profile)
+            else ["https://www.google.com/generate_204"]
+        )
+        working: list[str] = []
+        used_ports: set[int] = set()
+        for start in range(0, len(candidates), batch_size):
+            if self.cancel.is_set():
+                break
+            batch = candidates[start : start + batch_size]
+            tasks: list[tuple[str, int]] = []
+            for node in batch:
+                port = allocate_port("127.0.0.1", PROBE_PORT_START, PROBE_PORT_END, used_ports)
+                if port is None:
+                    log.warning("Шаг 3: нет свободных портов для батч-теста — узел пропущен")
+                    continue
+                used_ports.add(port)
+                tasks.append((node, port))
+            if not tasks:
+                continue
+
+            executor = ThreadPoolExecutor(max_workers=len(tasks))
+            try:
+                futures = {
+                    executor.submit(self._probe_node, node, port, probe_urls, None): node
+                    for node, port in tasks
+                }
+                for future in as_completed(futures):
+                    node = futures[future]
+                    try:
+                        alive = future.result()
+                    except Exception as exc:  # noqa: BLE001 - один сбой не роняет батч
+                        log.debug("Батч-тест узла %s завершился ошибкой: %s", node, exc)
+                        alive = False
+                    if alive:
+                        working.append(node)
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
+            if working:
+                # Есть рабочие узлы пачки — остальные пачки не проверяем.
+                break
+        return working
 
     def _build_probe_config(self, node_url: str, port: int) -> dict:
         """Создаёт временный конфиг sing-box для батч-теста одного узла.
